@@ -23,6 +23,7 @@ export const en = {
   'backup.creating': 'Creating backup…', 'backup.created': 'Backup created: {file}', 'backup.shared': 'Backup saved', 'backup.cancelled': 'Backup not saved',
   'backup.last': 'Last backup', 'backup.history': 'Backups made on this device', 'backup.restore': 'Restore from a backup', 'backup.restoreBody': 'Choose a weight-backup ZIP. It is checked completely before anything changes.',
   'backup.chooseFile': 'Choose backup file', 'backup.preview': 'Backup from {date} · app {version}', 'backup.identical': 'This backup is identical to the data on this device. Nothing to restore.',
+  'backup.legacyFingerprint': 'Made by an older app version: every file\'s checksum, the record counts and all records were checked; its overall data fingerprint cannot be recomputed.',
   'backup.replaceWarning': 'Restoring replaces ALL data on this device with the backup. A safety snapshot is taken first.', 'backup.restoreConfirm': 'Replace my data',
   'backup.restored': 'Restored {n} records', 'backup.reminderTitle': 'Time for a backup', 'backup.reminderBody': 'Your data is only on this device. Save a backup to Files or iCloud Drive.',
   'backup.records': '{n} records', 'backup.includes': 'Includes', 'backup.counts.sessions': 'Sessions', 'backup.counts.sets': 'Sets', 'backup.counts.exercises': 'Exercises',

@@ -150,6 +150,14 @@ describe('R-03 backup integrity (correctly checksummed but malformed archives)',
     await expect(B.inspectBackup(db, file)).rejects.toThrow(re);
     expect(await db.sets.toArray()).toEqual(before);
   };
+  it('a backup made now has a recomputable fingerprint; a Phase 3 backup is accepted on its checks and flagged', async () => {
+    const pv = await B.inspectBackup(db, backup);
+    expect(pv.manifest.canonicalVersion).toBe(B.CANONICAL_VERSION);
+    expect(pv.fingerprintVerified).toBe(true);
+    const old = await B.inspectBackup(db, new Blob([readFileSync('tests/fixtures/phase3-baseline-backup.zip')]));
+    expect(old.manifest.canonicalVersion).toBeUndefined();
+    expect(old.fingerprintVerified).toBe(false); // older fingerprints were taken from in-memory rows – not reproducible
+  });
   it('a required store missing from data.json', async () => {
     await refused(await repack(backup, (d) => { delete d.stores.sets; }), /missing.*sets|sets.*missing/i);
   });

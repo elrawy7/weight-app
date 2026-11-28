@@ -70,6 +70,7 @@ export function BackupPage() {
                 <SimpleGrid cols={3} spacing="xs">
                   {SHOWN.map((k) => <StatCard key={k} label={t(`backup.counts.${k}` as MsgKey)} value={pv.counts[k] ?? 0} />)}
                 </SimpleGrid>
+                {!pv.fingerprintVerified && <Text fz="sm" c="dimmed" data-testid="restore-legacy-fingerprint">{t('backup.legacyFingerprint')}</Text>}
                 {pv.identicalToCurrent ? <Alert color="blue" data-testid="restore-identical">{t('backup.identical')}</Alert> : (
                   <>
                     <Alert color="orange" icon={<IconAlertTriangle />}>{t('backup.replaceWarning')}</Alert>
