@@ -42,12 +42,14 @@ The build in `dist/` is a static site that works from any sub-path (relative URL
 npm ci
 npm run dev          # http://localhost:5173
 npm run check        # lint + i18n check + strict type-check + unit/integration tests + build (bundle budget) + runtime audit
-npm run e2e          # Playwright; serves dist/ under /weight-app/ like GitHub Pages
-E2E_FIXTURE=1 npx playwright test                     # force the synthetic fixture (what CI runs)
-PERF=1 npx playwright test e2e/perf.spec.ts --project=chromium-iphone   # 1,000 workouts / 50,000 sets / 5 years (synthetic)
-E2E_FIXTURE=1 npx playwright test e2e/a11y.spec.ts    # axe-core WCAG 2.1 A/AA, dark + light
+npm run e2e          # functional Playwright suite; serves dist/ under /weight-app/ like GitHub Pages
+E2E_FIXTURE=1 npm run e2e   # force the synthetic fixture (what CI runs)
+npm run e2e:a11y     # axe-core WCAG 2.1 A/AA, dark + light
+npm run e2e:measure  # layout measurements (iPhone viewport) – MEASURE_LABEL=<name>
+npm run e2e:perf     # 10 years / 100,000 sets (synthetic); gates = the documented performance requirements
 ```
-Requirements: Node 22. End-to-end tests run on an iPhone-sized Chromium, desktop Chromium and (in CI) WebKit. Without a personal import file they use a synthetic test fixture. CI also runs the dependency audit (shipped code blocks at moderate), the synthetic performance run and keeps the audit reports as artifacts; GitHub Actions are pinned to commit SHAs and updated by Dependabot.
+Every run keeps its own reports in `evidence/<time>-<suite>/` (HTML + JSON report, screenshots, a11y, layout and performance JSON); later runs never overwrite earlier ones. `EVIDENCE_RUN=<name>` sets the folder name.
+Requirements: Node 22. End-to-end tests run on an iPhone-sized Chromium, desktop Chromium and (in CI) WebKit. Without a personal import file they use a synthetic test fixture. CI also runs the dependency audit (shipped code blocks at moderate), accessibility, layout measurement and the synthetic performance run as separate steps and keeps all their reports and the audit reports as artifacts; GitHub Actions are pinned to commit SHAs and updated by Dependabot.
 
 ## Structure
 ```
