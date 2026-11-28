@@ -62,7 +62,8 @@ jobs:
           SUITE: measure
           EVIDENCE_RUN: ci-measure
           MEASURE_LABEL: ci
-      # R-06: documented requirements as gates (no idle time before the first ✓); see e2e/perf.spec.ts
+      # R-06: documented requirements as gates (no idle time before the first ✓); NFR-PERF-04 is accepted on the
+      # physical iPhone and gated here by documented regression thresholds (NFR-PERF-04-CI) – see e2e/perf.spec.ts
       - name: Performance – 10 years · 100,000 sets (synthetic)
         run: npx playwright test e2e/perf.spec.ts --project=chromium-iphone
         env:

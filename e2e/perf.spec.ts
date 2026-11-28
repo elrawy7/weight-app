@@ -10,7 +10,9 @@
  * Gates are the documented requirements, unchanged (docs/04 NFR, docs/05 BR, docs/12 backlog):
  *   NFR-PERF-01 start-up to an interactive dashboard ≤ 2.0 s (normal, and when records must be rebuilt)
  *   WO-01 AC1 first exercise ≤ 1 s after Start · BR-SES-02 / NFR-REL-01 set ✓ ≤ 300 ms (first, median AND max)
- *   NFR-PERF-03 input response (Event Timing duration of the ✓ taps) < 100 ms · NFR-PERF-04 previous performance < 20 ms
+ *   NFR-PERF-03 input response (Event Timing duration of the ✓ taps) < 100 ms
+ * NFR-PERF-04 (previous performance < 20 ms) is accepted on the physical iPhone; here it is reported, and CI gates
+ * regressions (NFR-PERF-04-CI: warm p50/p95/p99/max, cold p95/max – thresholds and evidence in the review package).
  * Everything else is reported without a gate (no documented threshold).
  */
 import { writeFileSync } from 'node:fs';
@@ -74,10 +76,12 @@ test('large synthetic history (10 years, 100k sets): start-up, workout, history,
   // real clock: page.clock would fake performance.now / requestAnimationFrame and distort every latency below
   await fresh(page);
   const lib = await page.evaluate(() => (window as unknown as { __weightDb: { exercises: { toCollection: () => { primaryKeys: () => Promise<string[]> } } } }).__weightDb.exercises.toCollection().primaryKeys());
-  const data = generateSynthetic({ libraryExerciseIds: lib, years: 10, workouts: 2000, setsTarget: 100_000 });
+  // PERF_YEARS (default 10 = NFR-PERF-04's size) only for the dataset-size comparison in the review evidence
+  const years = Number(process.env.PERF_YEARS ?? 10);
+  const data = generateSynthetic({ libraryExerciseIds: lib, years, workouts: 200 * years, setsTarget: 10_000 * years });
   // "Synthetic Day A" is planned on every weekday, so today (whatever the real date) has a workout to start
   for (const sc of data.schedules as { pattern: Record<string, string | null> }[]) for (const d of Object.keys(sc.pattern)) sc.pattern[d] = (data.templates[0] as { id: string }).id;
-  const r: Record<string, unknown> = { workouts: data.sessions.length, sets: data.sets.length, customExercises: data.exercises.length, years: 10, engine: 'Chromium (Playwright), iPhone 393×852 viewport, no CPU throttling', firstTickIdleMs: 0 };
+  const r: Record<string, unknown> = { workouts: data.sessions.length, sets: data.sets.length, customExercises: data.exercises.length, years, engine: 'Chromium (Playwright), iPhone 393×852 viewport, no CPU throttling', firstTickIdleMs: 0 };
   const t0 = Date.now();
   await page.evaluate(async (d) => {
     const db = (window as unknown as { __weightDb: { transaction: (m: string, t: unknown[], f: () => Promise<void>) => Promise<void>; table: (n: string) => { bulkAdd: (r: unknown[]) => Promise<unknown> }; tables: unknown[] } }).__weightDb;
@@ -104,23 +108,21 @@ test('large synthetic history (10 years, 100k sets): start-up, workout, history,
   r.startupNormal_toDashboardMedianMs = median(normal.map((x) => x.dashboard));
   r.startupNormal_recordsKind = await page.evaluate(async () => { await (window as unknown as { __weightRecordsReady: Promise<void> }).__weightRecordsReady; return (window as unknown as { __weightRecords?: string }).__weightRecords; });
 
-  // ── NFR-PERF-04: previous-performance lookup, per exercise of today's workout (the real function, timed in the page).
-  // Measured on a quiet screen (Settings), so the dashboard's own start-up reads do not run alongside ──
-  await page.goto('./?e2e#/settings');
-  await expect(page.getByTestId('set-e1rm')).toBeVisible({ timeout: 60_000 });
-  await page.evaluate(async () => { await (window as unknown as { __weightRecordsReady: Promise<void> }).__weightRecordsReady; });
-  await page.waitForTimeout(3000); // let the database settle after the rebuild's writes (steady state)
-  const lookup = await page.evaluate(async () => {
+  // ── NFR-PERF-04: previous-performance lookup (the real function, timed in the page) on a quiet screen (Settings).
+  // COLD = the first lookup of each exercise after a fresh page load (4 loads × 8 exercises); WARM = 13 further rounds
+  // over the same 8 exercises (104 lookups). Every sample is kept; min / median / p95 / p99 / max are reported. ──
+  type Lookup = { cold: number[]; warm: number[]; roundTrip: number; roundTripInTx: number; historyForMs: number; exercises: number; entriesPerExercise: number[] };
+  const measureLookups = (warmRounds: number) => page.evaluate(async (rounds): Promise<Lookup> => {
     const now = () => performance.now();
-    const w = window as unknown as { __weightDb: { templateExercises: { where: (k: string) => { equals: (v: string) => { toArray: () => Promise<{ exerciseId: string }[]> } } } }; __weightPerfApi: { previousPerformance: (db: unknown, id: string, b: unknown) => Promise<unknown>; historyFor: (db: unknown, ids: string[], b: unknown) => Promise<unknown> } };
+    const w = window as unknown as { __weightDb: { templateExercises: { where: (k: string) => { equals: (v: string) => { toArray: () => Promise<{ exerciseId: string }[]> } } }; sessionExercises: { where: (k: string) => { equals: (v: string) => { count: () => Promise<number> } } } }; __weightPerfApi: { previousPerformance: (db: unknown, id: string, b: unknown) => Promise<unknown>; historyFor: (db: unknown, ids: string[], b: unknown) => Promise<unknown> } };
     const ids = [...new Set((await w.__weightDb.templateExercises.where('templateId').equals('syn-tpl-000000').toArray()).map((x) => x.exerciseId))];
     const before = { id: '__perf__', localDate: '2099-12-31', startedAt: null }; // after the whole history
-    const each: number[] = [];
-    // the very first lookups after a start pay for a cold database cache and unoptimised code: reported separately
-    const cold: number[] = [];
+    const cold: number[] = [], warm: number[] = [];
     for (const id of ids) { const s = now(); await w.__weightPerfApi.previousPerformance(w.__weightDb, id, before); cold.push(now() - s); }
-    for (let round = 0; round < 3; round++) for (const id of ids) { const s = now(); await w.__weightPerfApi.previousPerformance(w.__weightDb, id, before); each.push(now() - s); }
-    // environment context: one small IndexedDB read, 20 times one after another (no threshold – explains CI vs local)
+    for (let round = 0; round < rounds; round++) for (const id of ids) { const s = now(); await w.__weightPerfApi.previousPerformance(w.__weightDb, id, before); warm.push(now() - s); }
+    const entriesPerExercise: number[] = [];
+    for (const id of ids) entriesPerExercise.push(await w.__weightDb.sessionExercises.where('exerciseId').equals(id).count());
+    // environment context: one small IndexedDB read, 20 times one after another (explains runner differences)
     const rt: number[] = [];
     for (let i = 0; i < 20; i++) { const s = now(); await (w.__weightDb as unknown as { kv: { get: (k: string) => Promise<unknown> } }).kv.get('recordsVersion'); rt.push(now() - s); }
     const rtTx: number[] = [];
@@ -128,16 +130,35 @@ test('large synthetic history (10 years, 100k sets): start-up, workout, history,
       const d = w.__weightDb as unknown as { kv: { get: (k: string) => Promise<unknown> }; transaction: (m: string, t: unknown, f: () => Promise<void>) => Promise<void> };
       await d.transaction('r', (w.__weightDb as unknown as { kv: unknown }).kv, async () => { for (let i = 0; i < 20; i++) { const s = now(); await d.kv.get('recordsVersion'); rtTx.push(now() - s); } });
     }
-    const h0 = now(); await w.__weightPerfApi.historyFor(w.__weightDb, ids, before);
-    return { roundTrip: rt.sort((x, y) => x - y)[10], roundTripInTx: rtTx.sort((x, y) => x - y)[10], cold: cold.map((x) => Math.round(x * 10) / 10), each: each.map((x) => Math.round(x * 10) / 10), historyForMs: Math.round(now() - h0), exercises: ids.length };
-  });
-  r.previousPerformance_firstPassMs = lookup.cold.join(', '); // first pass (cold cache), not gated – see the report
-  r.previousPerformance_eachMs = lookup.each.join(', ');
-  r.previousPerformance_medianMs = median(lookup.each);
-  r.previousPerformance_maxMs = Math.max(...lookup.each);
-  r.idbRoundTripMedianMs = Math.round(lookup.roundTrip * 10) / 10; // one small read in its own transaction – environment context
-  r.idbRoundTripInTransactionMedianMs = Math.round(lookup.roundTripInTx * 10) / 10; // the same read inside one open transaction
-  r.historyAllExercisesMs = lookup.historyForMs; // recents + bests for every exercise of the workout (no threshold documented)
+    const h0 = now(); if (rounds) await w.__weightPerfApi.historyFor(w.__weightDb, ids, before);
+    const r1 = (x: number) => Math.round(x * 10) / 10;
+    return { roundTrip: rt.sort((x, y) => x - y)[10], roundTripInTx: rtTx.sort((x, y) => x - y)[10], cold: cold.map(r1), warm: warm.map(r1), historyForMs: Math.round(now() - h0), exercises: ids.length, entriesPerExercise };
+  }, warmRounds);
+  const quietPage = async () => {
+    await page.goto('./?e2e#/settings');
+    await page.reload(); // a fresh page load: cold caches, unoptimised code
+    await expect(page.getByTestId('set-e1rm')).toBeVisible({ timeout: 60_000 });
+    await page.evaluate(async () => { await (window as unknown as { __weightRecordsReady: Promise<void> }).__weightRecordsReady; });
+    await page.waitForTimeout(3000); // let start-up work and the database settle (steady state)
+  };
+  const coldAll: number[] = [];
+  let lookup: Lookup | null = null;
+  for (let load = 0; load < 4; load++) {
+    await quietPage();
+    const m = await measureLookups(load === 3 ? 13 : 0);
+    coldAll.push(...m.cold);
+    if (load === 3) lookup = m;
+  }
+  const pct = (a: number[], p: number) => { const s = [...a].sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.max(0, Math.ceil((p / 100) * s.length) - 1))]; };
+  const dist = (a: number[]) => ({ n: a.length, min: Math.min(...a), p50: pct(a, 50), p95: pct(a, 95), p99: pct(a, 99), max: Math.max(...a) });
+  r.previousPerformance_cold = { ...dist(coldAll), samples: coldAll.join(', ') };
+  r.previousPerformance_warm = { ...dist(lookup!.warm), samples: lookup!.warm.join(', ') };
+  r.previousPerformance_dataset = { workouts: data.sessions.length, sets: data.sets.length, exercisesLookedUp: lookup!.exercises, entriesPerExercise: lookup!.entriesPerExercise.join(', ') };
+  r.previousPerformance_medianMs = pct(lookup!.warm, 50);
+  r.previousPerformance_maxMs = Math.max(...lookup!.warm);
+  r.idbRoundTripMedianMs = Math.round(lookup!.roundTrip * 10) / 10; // one small read in its own transaction – environment context
+  r.idbRoundTripInTransactionMedianMs = Math.round(lookup!.roundTripInTx * 10) / 10; // the same read inside one open transaction
+  r.historyAllExercisesMs = lookup!.historyForMs; // recents + bests for every exercise of the workout (no threshold documented)
 
   // ── workout start + IMMEDIATE first ✓, repeated (each start is discarded again) – the first tap is the critical case ──
   const startEach: number[] = [], firstEach: number[] = [], firstLong: string[] = [];
@@ -234,7 +255,7 @@ test('large synthetic history (10 years, 100k sets): start-up, workout, history,
   r.restoreInspectMs = Date.now() - i0;
   r.restoreInspectResult = (await page.getByTestId('restore-preview').count()) ? 'preview shown' : (await page.getByTestId('backup-msg').textContent()) ?? '';
 
-  // ── gates: the documented requirements, unchanged ──
+  // ── gates: the documented requirements (NFR-PERF-04 via its documented CI regression thresholds) ──
   const gates: { id: string; metric: string; value: number; limit: number; op: '<=' | '<' }[] = [
     { id: 'NFR-PERF-01', metric: 'startupNormal_toDashboardMedianMs', value: Number(r.startupNormal_toDashboardMedianMs), limit: 2000, op: '<=' },
     { id: 'NFR-PERF-01', metric: 'startupRebuild_toDashboardMs', value: Number(r.startupRebuild_toDashboardMs), limit: 2000, op: '<=' },
@@ -243,8 +264,14 @@ test('large synthetic history (10 years, 100k sets): start-up, workout, history,
     { id: 'BR-SES-02', metric: 'setComplete_medianMs', value: Number(r.setComplete_medianMs), limit: 300, op: '<=' },
     { id: 'BR-SES-02', metric: 'setComplete_maxMs', value: Number(r.setComplete_maxMs), limit: 300, op: '<=' },
     { id: 'NFR-PERF-03', metric: 'inputEvent_maxDurationMs', value: Number(r.inputEvent_maxDurationMs), limit: 100, op: '<' },
-    { id: 'NFR-PERF-04', metric: 'previousPerformance_maxMs', value: Number(r.previousPerformance_maxMs), limit: 20, op: '<' },
+    // NFR-PERF-04 (< 20 ms) is accepted on the physical iPhone (owner decision, 28 Nov 2026); CI gates regressions with
+    // thresholds set from measured evidence – documented in the Phase 3.1 review package (12-nfr-perf-04-verification-method)
+    ...([['p50', 35], ['p95', 50], ['p99', 80], ['max', 150]] as const).map(([k, lim]) => ({ id: 'NFR-PERF-04-CI', metric: `previousPerformance_warm.${k}`, value: (r.previousPerformance_warm as Record<string, number>)[k], limit: lim, op: '<=' as const })),
+    ...([['p95', 50], ['max', 150]] as const).map(([k, lim]) => ({ id: 'NFR-PERF-04-CI', metric: `previousPerformance_cold.${k}`, value: (r.previousPerformance_cold as Record<string, number>)[k], limit: lim, op: '<=' as const })),
   ];
+  // the documented target, evaluated and reported in every environment (pending verification on the iPhone)
+  const w4 = r.previousPerformance_warm as Record<string, number>, c4 = r.previousPerformance_cold as Record<string, number>;
+  r.previousPerformance_target20 = { requirement: 'NFR-PERF-04 < 20 ms – pending physical-device verification', warmMax: w4.max, coldMax: c4.max, metInThisEnvironment: w4.max < 20 && c4.max < 20 };
   r.gates = gates.map((g) => ({ ...g, pass: g.op === '<' ? g.value < g.limit : g.value <= g.limit }));
   // every attempt is kept (a CI retry writes browser-retry1.json next to the first one – R-07)
   r.attempt = test.info().retry;
