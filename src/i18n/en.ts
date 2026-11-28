@@ -159,7 +159,7 @@ export const en = {
   'wo.seconds': 'Seconds', 'wo.secShort': '{n} s', 'wo.repsShort': 'reps', 'wo.rpe': 'RPE', 'wo.bw': 'BW',
   'wo.painPrompt': 'Knee pain after this exercise? (0–10, optional)', 'wo.painHigh': 'Pain 4+ : next time the load will not be increased. Consider the knee-friendly swap.', 'wo.painShort': 'Pain {n}',
   'wo.sessionNote': 'Note for this workout', 'wo.noteSaveFailed': 'The note could not be saved. It is still on screen – it will be saved again on your next change.',
-  'wo.why': 'Why?', 'wo.finishShort': 'Finish', 'wo.progressLine': '{e}/{et} exercises · {s}/{st} sets', 'wo.navigator': 'Exercises in this workout', 'wo.navItem': '{name}, {done} of {total} sets done', 'wo.setsDoneSr': 'sets done',
+  'wo.why': 'Why?', 'wo.lastFailed': '{n} failed attempt(s) at {w}', 'wo.finishShort': 'Finish', 'wo.progressLine': '{e}/{et} exercises · {s}/{st} sets', 'wo.navigator': 'Exercises in this workout', 'wo.navItem': '{name}, {done} of {total} sets done', 'wo.setsDoneSr': 'sets done',
   'wo.compactView': 'Switch to compact view', 'wo.expandedView': 'Switch to expanded view', 'wo.watchForm': 'Watch form', 'wo.findForm': 'Find form video',
   'wo.watchFormAria': 'Watch form video for {name} (opens YouTube)', 'wo.findFormAria': 'Find form video for {name} (YouTube search)', 'wo.colKg': '{unit}', 'wo.colReps': 'reps', 'wo.colSet': 'Set', 'wo.whyHide': 'Hide details', 'wo.restSkipped': 'Rest skipped', 'wo.skipRest': 'Skip remaining sets',
   'wo.replacedKept': '{name} – replaced after {n} set(s); those sets are kept', 'wo.minutes': 'Minutes', 'wo.distanceKm': 'Distance (km)', 'wo.incline': 'Incline %', 'wo.speed': 'Speed km/h',

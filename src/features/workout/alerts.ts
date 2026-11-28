@@ -1,6 +1,17 @@
 /** TMR-03: sound, speech, vibration and visual flash for the rest timer (all optional, all local). */
 let ctx: AudioContext | null = null;
 
+/**
+ * R-06: creating the audio context takes tens of milliseconds, so it is prepared while the workout screen is idle
+ * (allowed without a tap – it starts suspended); the tap itself then only resumes it (iOS needs that in a gesture).
+ */
+export function prepareAudio(): void {
+  try {
+    const AC = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (AC) ctx ??= new AC();
+  } catch { /* audio unavailable */ }
+}
+
 /** iOS only plays Web Audio after a user gesture: call this from a tap (e.g. ticking a set). */
 export function unlockAudio(): void {
   try {

@@ -11,26 +11,39 @@ import type { Best } from './workoutOps';
 const sortKey = (s: { localDate: string; startedAt: string | null }) => `${s.localDate}|${s.startedAt ?? ''}`;
 
 /** Up to 4 most recent completed performances per exercise, strictly before `before` (newest first). */
-export async function recentPerfs(db: WeightDB, exerciseIds: ID[], before: Pick<WorkoutSession, 'id' | 'localDate' | 'startedAt'>): Promise<Map<ID, RecentPerf[]>> {
-  return (await historyFor(db, exerciseIds, before)).recents;
+/**
+ * The last (up to 4) performances per exercise. R-06: with `from` only workouts on or after that date are read first
+ * (an index range instead of years of sets); exercises with fewer than 4 found there are looked up in the full
+ * history, so the result is the same as without `from`.
+ */
+export async function recentPerfs(db: WeightDB, exerciseIds: ID[], before: Pick<WorkoutSession, 'id' | 'localDate' | 'startedAt'>, o: { from?: string } = {}): Promise<Map<ID, RecentPerf[]>> {
+  if (!o.from) return (await historyFor(db, exerciseIds, before)).recents;
+  const near = (await historyFor(db, exerciseIds, before, { from: o.from })).recents;
+  const short = exerciseIds.filter((id) => (near.get(id)?.length ?? 0) < 4);
+  if (short.length) for (const [id, list] of (await historyFor(db, short, before)).recents) near.set(id, list);
+  return near;
 }
 
 /**
  * E-06: what the workout screen needs from earlier workouts – recent performances (suggestions) and all-time bests
  * (PR detection) – from ONE read of the history of these exercises.
  */
-export async function historyFor(db: WeightDB, exerciseIds: ID[], before: Pick<WorkoutSession, 'id' | 'localDate' | 'startedAt'>): Promise<{ recents: Map<ID, RecentPerf[]>; bests: Map<ID, Best> }> {
+export async function historyFor(db: WeightDB, exerciseIds: ID[], before: Pick<WorkoutSession, 'id' | 'localDate' | 'startedAt'>, o: { from?: string } = {}): Promise<{ recents: Map<ID, RecentPerf[]>; bests: Map<ID, Best> }> {
   const recents = new Map<ID, RecentPerf[]>();
   const bests = new Map<ID, Best>();
   if (!exerciseIds.length) return { recents, bests };
   const limit = sortKey(before);
   const exs = new Map((await db.exercises.bulkGet(exerciseIds)).filter((e): e is NonNullable<typeof e> => !!e).map((e) => [e.id, e]));
-  const perfs = (await performancesOf(db, exerciseIds)).filter((p) => p.sessionId !== before.id && sortKey(p) < limit && working(p).length).sort(perfOrder).reverse();
+  // R-01: a workout counts as the latest attempt when something was done – completed sets, failed attempts – or pain
+  // was recorded; only bests are limited to completed working sets
+  const perfs = (await performancesOf(db, exerciseIds, { withPainOnly: true, from: o.from })).filter((p) => p.sessionId !== before.id && sortKey(p) < limit && (working(p).length || failedAttempts(p).length || p.painScore != null)).sort(perfOrder).reverse();
   for (const p of perfs) {
     const list = recents.get(p.exerciseId) ?? [];
+    const fa = failedAttempts(p);
     if (list.length < 4) list.push({
       localDate: p.localDate, painScore: p.painScore ?? null, sets: working(p).map((s) => ({ weightKg: s.weightKg, reps: s.reps, rpe: s.rpe })),
-      planned: p.plannedWorking, failed: failedAttempts(p).length, // B-02: partial workouts are recognised
+      planned: p.plannedWorking, failed: fa.length, // B-02: partial workouts are recognised
+      ...(fa.length ? { failedSets: fa.map((s) => ({ weightKg: s.weightKg, reps: s.reps, rpe: s.rpe })) } : {}),
     });
     recents.set(p.exerciseId, list);
     const b = bests.get(p.exerciseId) ?? { maxWeightKg: 0, maxE1rm: 0, maxReps: 0 };

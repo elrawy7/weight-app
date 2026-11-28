@@ -1,6 +1,7 @@
 /** Active workout / edit a logged workout (WO-01…17, TMR-01…03). Every change is written to IndexedDB immediately. */
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
+import { foreground } from '../../db/priority';
 import { useNavigate, useParams } from 'react-router-dom';
 import { ActionIcon, Alert, Anchor, Badge, Button, Card, Checkbox, Collapse, Drawer, Group, Menu, NumberInput, Stack, Text, Textarea, Title } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
@@ -28,7 +29,7 @@ import { RestTimerPanel, useHeightVar, useNow, mmss, type NextUp } from './RestT
 import { ExerciseHistorySheet } from './ExerciseHistory';
 import { SetLine, type Ghost } from './SetLine';
 import { prevList, setLabel } from './format';
-import { unlockAudio } from './alerts';
+import { prepareAudio, unlockAudio } from './alerts';
 import { FinishSheet } from './FinishSheet';
 
 interface Row { se: WorkoutSessionExercise; ex: Exercise | undefined; sets: WorkoutSet[]; video?: ExerciseVideo; muscles: string[]; legacy?: LegacyPerformance; best: W.Best | null; recent: RecentPerf[]; alt?: string; deloadDismissed: boolean; bodyweightKg: number | null; historyReady: boolean }
@@ -69,17 +70,26 @@ export function WorkoutPage() {
 
   // E-06: two loads. LIVE – this workout only (session, its exercises and sets): cheap, re-runs on every tap.
   const live0 = useLiveQuery(async () => {
+    // R-06: independent reads are issued together (3 rounds instead of 8), so a ✓ shows sooner when the database is busy
     const s = await db.sessions.get(id);
     if (!s) return { s: undefined } as const;
-    const ses = (await db.sessionExercises.where('sessionId').equals(id).toArray()).sort((a, b) => a.orderIndex - b.orderIndex);
+    const [ses0, tpl, program, warmKv, dismissedKv] = await Promise.all([
+      db.sessionExercises.where('sessionId').equals(id).toArray(),
+      s.templateId ? db.templates.get(s.templateId) : Promise.resolve(undefined),
+      s.programId ? db.programs.get(s.programId) : Promise.resolve(undefined),
+      db.kv.get(`warmup:${s.localDate}`), db.kv.get('deloadDismissed'),
+    ]);
+    const ses = ses0.sort((a, b) => a.orderIndex - b.orderIndex);
     const exIds = [...new Set(ses.map((x) => x.exerciseId))];
-    const exs = new Map((await db.exercises.bulkGet(exIds)).filter((e): e is Exercise => !!e).map((e) => [e.id, e]));
-    const sets = ses.length ? await db.sets.where('sessionExerciseId').anyOf(ses.map((x) => x.id)).toArray() : [];
-    const tpl = s.templateId ? await db.templates.get(s.templateId) : undefined;
-    const program = s.programId ? await db.programs.get(s.programId) : undefined;
-    const warmChecked = ((await db.kv.get(`warmup:${s.localDate}`))?.value as string[] | undefined) ?? [];
-    const warmEx = tpl ? await db.exercises.bulkGet(tpl.warmup.map((w) => w.exerciseId ?? '__none')) : [];
-    const dismissed = ((await db.kv.get('deloadDismissed'))?.value as Record<string, string> | undefined) ?? {};
+    const [exList, sets, warmEx] = await Promise.all([
+      db.exercises.bulkGet(exIds),
+      // one keyed read per exercise, all at once (an anyOf cursor needs a round trip per step – slow when busy)
+      Promise.all(ses.map((x) => db.sets.where('sessionExerciseId').equals(x.id).toArray())).then((l) => l.flat()),
+      tpl ? db.exercises.bulkGet(tpl.warmup.map((w) => w.exerciseId ?? '__none')) : Promise.resolve([]),
+    ]);
+    const exs = new Map(exList.filter((e): e is Exercise => !!e).map((e) => [e.id, e]));
+    const warmChecked = (warmKv?.value as string[] | undefined) ?? [];
+    const dismissed = (dismissedKv?.value as Record<string, string> | undefined) ?? {};
     return { s, ses, exIds, exs, sets, tpl, program, warmChecked, warmEx, dismissed } as const;
   }, [db, id]);
   // HISTORY – earlier workouts (bests, recent performances, videos, muscles…): loaded once per exercise list. It does
@@ -141,6 +151,17 @@ export function WorkoutPage() {
     document.addEventListener('visibilitychange', onVis);
     return () => { cancelled = true; document.removeEventListener('visibilitychange', onVis); void lock?.release(); };
   }, [live, settings.keepAwake]);
+  // R-06 (memoised cards, see below): stable callbacks that always call the latest handler
+  const latest = useRef<{ onToggle: (r: Row, set: WorkoutSet, ghost: Ghost) => Promise<void>; onDelete: (set: WorkoutSet) => Promise<void> }>({ onToggle: async () => undefined, onDelete: async () => undefined });
+  const stableToggle = useCallback((r: Row, set: WorkoutSet, ghost: Ghost) => latest.current.onToggle(r, set, ghost), []);
+  const stableDelete = useCallback((set: WorkoutSet) => latest.current.onDelete(set), []);
+  // R-06: get the rest-timer sound ready while idle, so the first ✓ does not pay for it
+  useEffect(() => {
+    if (!live) return;
+    const ric = (window as unknown as { requestIdleCallback?: (f: () => void, o?: { timeout: number }) => number }).requestIdleCallback;
+    const id = ric ? ric(prepareAudio, { timeout: 2000 }) : window.setTimeout(prepareAudio, 500);
+    return () => { const cic = (window as unknown as { cancelIdleCallback?: (n: number) => void }).cancelIdleCallback; if (ric && cic) cic(id); else window.clearTimeout(id); };
+  }, [live]);
   const wakeTip = useLiveQuery(async () => (await db.kv.get('wakeTipShown'))?.value === true, [db]);
 
   const targetRpe = useMemo(() => (data?.program && s?.programWeek ? data.program.weeks.find((w) => w.week === s.programWeek)?.rpe : undefined), [data, s]);
@@ -162,15 +183,19 @@ export function WorkoutPage() {
   const dateText = formatDate(s.localDate, { weekday: 'short', day: 'numeric', month: 'short' });
 
   const onToggle = async (row: Row, set: WorkoutSet, ghost: Ghost) => {
-    unlockAudio();
     try {
       const measure = row.ex?.tracking === 'duration' ? 'duration' : 'reps';
+      // R-06: both transactions are queued at the tap, in this order (the read sees the set before the change), and
+      // the one-off audio set-up (iOS needs it inside a tap) runs while the database works instead of before it
+      const beforeP = db.sets.get(set.id);
+      const done = foreground(W.toggleSetComplete(db, set.id, ghost, measure));
+      unlockAudio();
       // PR-02 (≤ 300 ms): judge the PR from the values being saved before the slower status writes
-      const before = await db.sets.get(set.id);
+      const before = await beforeP;
       let willComplete = !!before && !before.completed && before.setType !== 'warmup';
       if (willComplete) { try { W.completedValues(row.ex, before!, ghost, measure); } catch { willComplete = false; } } // no toast for a set that will be rejected
       if (willComplete && row.ex) livePrToast(row, before!, ghost, settings.weightUnit);
-      const r = await W.toggleSetComplete(db, set.id, ghost, measure);
+      const r = await done;
       if (r.completed && r.startRest && live && s.status === 'active') await W.startRest(db, { sessionId: s.id, exerciseName: row.ex?.name ?? '', durationSec: r.restSec || settings.defaultRestSec, setId: set.id });
       // WO-09: inside a superset round, jump to the next exercise of the group (no rest yet)
       if (r.completed && !r.startRest && row.se.supersetGroup && set.setType !== 'warmup') {
@@ -191,6 +216,10 @@ export function WorkoutPage() {
     const next = warmChecked.includes(wid) ? warmChecked.filter((x) => x !== wid) : [...warmChecked, wid];
     await db.kv.put({ key: `warmup:${s.localDate}`, value: next });
   };
+
+  // R-06: the exercise cards are memoised (only a changed card re-renders on a ✓); their callbacks stay stable and
+  // always call the latest handler
+  latest.current = { onToggle, onDelete };
 
   // D-03 progress: exercises done / total and working sets done / planned (skipped exercises and skipped remainders excluded)
   const prog = visible.filter((r) => r.se.status !== 'skipped').reduce((a, r) => {
@@ -304,7 +333,7 @@ export function WorkoutPage() {
         {visible.length === 0 && <EmptyState icon={<IconPlus />} title={t('wo.noExercises')} body={t('wo.noExercisesBody')} />}
         {visible.map((row, i) => (
           <ExerciseBlock key={row.se.id} row={row} session={s} program={data.program} index={i} count={visible.length} targetRpe={targetRpe} compact={compact}
-            onToggle={onToggle} onDelete={onDelete} onHistory={() => setHistoryOf(row)} onInfo={() => setInfoOf(row)}
+            onToggle={stableToggle} onDelete={stableDelete} onHistory={() => setHistoryOf(row)} onInfo={() => setInfoOf(row)}
             onReplace={() => setPicker({ mode: 'replace', seId: row.se.id, exclude: row.se.exerciseId })} />
         ))}
 
@@ -345,7 +374,25 @@ export function WorkoutPage() {
   );
 }
 
-function ExerciseBlock({ row, session, program, index, count, targetRpe, compact, onToggle, onDelete, onHistory, onInfo, onReplace }: {
+type BlockProps = Parameters<typeof ExerciseBlockInner>[0];
+/**
+ * R-06: re-render a card only when what it shows changed (the database returns new objects on every read, so the
+ * comparison is by value). Callbacks are not compared: onToggle/onDelete are stable, the others only use ids.
+ */
+function sameBlock(a: BlockProps, b: BlockProps): boolean {
+  if (a.index !== b.index || a.count !== b.count || a.targetRpe !== b.targetRpe || a.compact !== b.compact) return false;
+  const sa = a.session, sb = b.session;
+  if (sa.id !== sb.id || sa.status !== sb.status || sa.localDate !== sb.localDate || sa.dateSource !== sb.dateSource) return false;
+  if (a.program?.id !== b.program?.id || a.program?.updatedAt !== b.program?.updatedAt) return false;
+  const ra = a.row, rb = b.row;
+  if (ra.recent !== rb.recent || ra.best !== rb.best || ra.video !== rb.video || ra.legacy !== rb.legacy || ra.alt !== rb.alt || ra.deloadDismissed !== rb.deloadDismissed
+    || ra.bodyweightKg !== rb.bodyweightKg || ra.historyReady !== rb.historyReady || ra.muscles.join('|') !== rb.muscles.join('|')) return false;
+  if (ra.ex?.id !== rb.ex?.id || ra.ex?.updatedAt !== rb.ex?.updatedAt) return false;
+  return JSON.stringify(ra.se) === JSON.stringify(rb.se) && JSON.stringify(ra.sets) === JSON.stringify(rb.sets);
+}
+const ExerciseBlock = memo(ExerciseBlockInner, sameBlock);
+
+function ExerciseBlockInner({ row, session, program, index, count, targetRpe, compact, onToggle, onDelete, onHistory, onInfo, onReplace }: {
   row: Row; session: WorkoutSession; program?: WorkoutProgram; index: number; count: number; targetRpe?: string; compact: boolean;
   onToggle: (row: Row, set: WorkoutSet, ghost: Ghost) => Promise<void>; onDelete: (set: WorkoutSet) => Promise<void>; onHistory: () => void; onInfo: () => void; onReplace: () => void;
 }) {
@@ -385,6 +432,8 @@ function ExerciseBlock({ row, session, program, index, count, targetRpe, compact
   const videoUrl = verified ? row.video!.url : ex ? youtubeSearchUrl(ex.name) : null;
   const formLabel = verified ? t('wo.watchForm') : t('wo.findForm');
   const formAria = verified ? t('wo.watchFormAria', { name: ex?.name ?? '' }) : t('wo.findFormAria', { name: ex?.name ?? '' });
+  // R-01: a workout where every set failed is shown as such ("3 failed attempts at 62.5 kg"), not as an empty line
+  const lastSetsText = prev ? [prev.sets.length ? prevList(prev.sets, unit) : '', prev.failed?.length ? t('wo.lastFailed', { n: prev.failed.length, w: formatWeight(prev.failed[0].weightKg ?? 0, unit) }) : ''].filter(Boolean).join(' · ') : '';
   const lastLine = prev ? `${t('wo.lastTime', { date: formatDate(prev.localDate, { weekday: 'short', day: 'numeric', month: 'short' }) })}${prev.templateName ? ` · ${prev.templateName}` : ''}: ` : null;
 
   return (
@@ -426,7 +475,7 @@ function ExerciseBlock({ row, session, program, index, count, targetRpe, compact
 
       {!se.cardio && compact && (
         <Text fz="xs" mt={2} lineClamp={2} data-testid="wo-last">
-          {prev ? <><Text span fw={600} fz="xs">{lastLine}</Text><span data-testid="wo-last-sets">{prevList(prev.sets, unit)}</span>{prev.painScore != null && prev.painScore >= 4 && <Text span fz="xs" c="orange"> · {t('wo.lastPain', { n: prev.painScore })}</Text>}</>
+          {prev ? <><Text span fw={600} fz="xs">{lastLine}</Text><span data-testid="wo-last-sets">{lastSetsText}</span>{prev.painScore != null && prev.painScore >= 4 && <Text span fz="xs" c="orange"> · {t('wo.lastPain', { n: prev.painScore })}</Text>}</>
             : <Text span fz="xs" fw={600} data-testid="wo-first-time">{t('wo.firstTime')}</Text>}
         </Text>
       )}
@@ -435,7 +484,7 @@ function ExerciseBlock({ row, session, program, index, count, targetRpe, compact
           {prev ? (
             <>
               <Text fz="sm" fw={600}>{t('wo.lastTime', { date: formatDate(prev.localDate, { weekday: 'short', day: 'numeric', month: 'short' }) })}{prev.templateName ? ` · ${prev.templateName}` : ''}</Text>
-              <Text fz="sm" data-testid="wo-last-sets">{prevList(prev.sets, unit)}</Text>
+              <Text fz="sm" data-testid="wo-last-sets">{lastSetsText}</Text>
               {prev.painScore != null && prev.painScore >= 4 && <Text fz="xs" c="orange">{t('wo.lastPain', { n: prev.painScore })}</Text>}
             </>
           ) : (

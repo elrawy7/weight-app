@@ -22,17 +22,31 @@ export class BackupError extends Error {}
 const ManifestZ = z.object({
   format: z.literal(BACKUP_FORMAT), formatVersion: z.number().int(), schemaVersion: z.number().int(), appVersion: z.string(), createdAt: z.string(),
   counts: z.record(z.string(), z.number()), files: z.record(z.string(), z.string().length(64)), dataSha256: z.string().length(64),
+  /** R-03: which canonical form `dataSha256` was computed from (absent in backups made before Phase 3.1 final). */
+  canonicalVersion: z.number().int().optional(),
 });
 export type Manifest = z.infer<typeof ManifestZ>;
 
 const csvCell = (v: unknown) => { const s = v === null || v === undefined ? '' : String(v); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
 const csv = (header: string[], rows: unknown[][]) => [header.join(','), ...rows.map((r) => r.map(csvCell).join(','))].join('\n') + '\n';
 
+/**
+ * Stores that a backup of a given schema version may lack, because an explicitly supported migration adds them.
+ * R-03: every other store must be present. (The store list has not changed since Phase 1, so none for v1.)
+ */
+export const OPTIONAL_STORES: Record<number, string[]> = { 1: [] };
+
+/** R-03: all stores are read in ONE read-only transaction – a consistent snapshot, even with another tab writing. */
 async function collect(db: WeightDB) {
+  const snapshot = await db.transaction('r', db.tables.filter((t) => DATA_STORES.includes(t.name)), async () => {
+    const out: Record<string, Record<string, unknown>[]> = {};
+    for (const name of DATA_STORES) out[name] = await db.table(name).toArray();
+    return out;
+  });
   const data: Record<string, unknown[]> = {};
   const photos: { path: string; blob: Blob }[] = [];
   for (const name of DATA_STORES) {
-    const rows = await db.table(name).toArray();
+    const rows = snapshot[name];
     if (name === 'progressPhotos') {
       data[name] = rows.map((r: Record<string, unknown>) => {
         const { blob, thumbBlob, ...rest } = r as { blob?: Blob; thumbBlob?: Blob } & Record<string, unknown>;
@@ -79,7 +93,7 @@ export async function createBackup(db: WeightDB, appVersion: string, now = new D
   const counts = Object.fromEntries(Object.entries(data).map(([k, v]) => [k, v.length]));
   const manifest: Manifest = {
     format: BACKUP_FORMAT, formatVersion: BACKUP_FORMAT_VERSION, schemaVersion: CURRENT_SCHEMA_VERSION, appVersion, createdAt: now.toISOString(), counts, files,
-    dataSha256: await sha256Hex(canonicalJson(stripVolatile(data))),
+    dataSha256: await fingerprint(data), canonicalVersion: CANONICAL_VERSION,
   };
   zip.file('manifest.json', JSON.stringify(manifest, null, 1));
   const blob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE', mimeType: 'application/zip' });
@@ -88,11 +102,31 @@ export async function createBackup(db: WeightDB, appVersion: string, now = new D
   return { blob, fileName, manifest };
 }
 
+/**
+ * Runtime keys left out of the content fingerprint, per canonical version: 1 = Phase 1–3 backups, 2 = Phase 3.1
+ * (f95ac25), 3 = now. R-03: a restore recomputes the fingerprint with the version the backup was made with.
+ */
+const RUNTIME_KV: Record<number, string[]> = {
+  1: ['lastRestoreHash'],
+  2: ['lastRestoreHash', 'restTimer', 'recordsVersion', 'recordsDirty'],
+  3: ['lastRestoreHash', 'restTimer', 'recordsVersion', 'recordsDirty', 'recordsSeq'],
+};
+export const CANONICAL_VERSION = 3;
+
+/**
+ * R-03: the fingerprint is computed from the JSON form of the data (exactly what data.json holds), so a restore can
+ * recompute it. Version 1/2 fingerprints were computed from the in-memory rows, where keys holding `undefined` (which
+ * JSON drops) were included – those cannot be recomputed from the file.
+ */
+export const fingerprint = (stores: Record<string, unknown[]>, version = CANONICAL_VERSION) =>
+  sha256Hex(canonicalJson(stripVolatile(JSON.parse(JSON.stringify(stores)) as Record<string, unknown[]>, version)));
+
 /** Content fingerprint that ignores bookkeeping stores, so "same data" is detected across backups (BAK-02 AC3). */
-function stripVolatile(data: Record<string, unknown[]>) {
+function stripVolatile(data: Record<string, unknown[]>, version = CANONICAL_VERSION) {
   const { backups: _b, kv, settings, ...rest } = data;
   // runtime state (rest timer, records bookkeeping) is not part of "the same data"
-  const kvStable = (kv as { key: string }[] | undefined)?.filter((k) => !['lastRestoreHash', 'restTimer', 'recordsVersion', 'recordsDirty'].includes(k.key)) ?? [];
+  const skip = RUNTIME_KV[version] ?? RUNTIME_KV[CANONICAL_VERSION];
+  const kvStable = (kv as { key: string }[] | undefined)?.filter((k) => !skip.includes(k.key)) ?? [];
   const settingsStable = (settings as Record<string, unknown>[] | undefined)?.map(({ lastBackupAt: _l, persistCheckedAt: _p, persistGranted: _g, updatedAt: _u, ...s }) => s) ?? [];
   return { ...rest, kv: kvStable, settings: settingsStable };
 }
@@ -108,6 +142,8 @@ export async function recordBackup(db: WeightDB, r: BackupResult): Promise<void>
 
 export interface RestorePreview {
   manifest: Manifest; counts: Record<string, number>; identicalToCurrent: boolean; data: Record<string, unknown[]>; photos: Map<string, Blob>;
+  /** R-03: false only for a backup made before canonical version 3 whose fingerprint cannot be recomputed. */
+  fingerprintVerified: boolean;
 }
 
 /**
@@ -158,12 +194,42 @@ export async function inspectBackup(db: WeightDB, file: Blob): Promise<RestorePr
   if (!parsed || parsed.format !== BACKUP_FORMAT || typeof parsed.stores !== 'object' || parsed.stores === null || Array.isArray(parsed.stores)) throw new BackupError('data.json is not a Weight backup.');
   if (parsed.schemaVersion !== undefined && parsed.schemaVersion !== manifest.schemaVersion) throw new BackupError('The schema version in data.json does not match the manifest – the backup is damaged.');
   for (const s of Object.keys(parsed.stores)) if (!DATA_STORES.includes(s)) throw new BackupError(`Unknown store in backup: ${s}`);
+  // R-03: every required store present (an absent store would otherwise be restored as EMPTY)
+  const optional = OPTIONAL_STORES[manifest.schemaVersion] ?? [];
+  for (const s of DATA_STORES) if (!(s in parsed.stores) && !optional.includes(s)) throw new BackupError(`The store "${s}" is missing from data.json – the backup is incomplete. Nothing was changed.`);
   for (const s of DATA_STORES) if (!Array.isArray(parsed.stores[s] ?? [])) throw new BackupError(`Store ${s} is not a list.`);
+  // R-03: record counts in the manifest match the data
+  for (const s of new Set([...DATA_STORES, ...Object.keys(manifest.counts)])) {
+    const n = (parsed.stores[s] ?? []).length;
+    if ((manifest.counts[s] ?? 0) !== n) throw new BackupError(`Record count for "${s}" does not match the manifest (${manifest.counts[s] ?? 0} listed, ${n} found) – the backup is inconsistent. Nothing was changed.`);
+  }
+  // R-03: the canonical data fingerprint is recomputed and must match the manifest. Backups made before canonical
+  // version 3 are checked against the old forms too; if none reproduces it they are accepted on their file checksums
+  // (verified above) and the preview says the fingerprint could not be verified.
+  let fingerprintVerified = false;
+  let fpVersion = manifest.canonicalVersion ?? 2;
+  if (manifest.canonicalVersion !== undefined) {
+    if (!RUNTIME_KV[manifest.canonicalVersion] || (await fingerprint(parsed.stores, manifest.canonicalVersion)) !== manifest.dataSha256) throw new BackupError('The data does not match the fingerprint in the manifest – the backup was changed or is damaged. Nothing was changed.');
+    fingerprintVerified = true;
+  } else {
+    for (const v of [2, 1]) if ((await fingerprint(parsed.stores, v)) === manifest.dataSha256) { fingerprintVerified = true; fpVersion = v; break; }
+  }
   validateRows(parsed.stores);
   checkIntegrity(parsed.stores);
+  // R-03: every photo a record refers to is in the archive (listed and checksum-verified above)
+  for (const r of (parsed.stores.progressPhotos ?? []) as { id: string; blobPath?: unknown; thumbPath?: unknown }[]) {
+    for (const ref of [r.blobPath, r.thumbPath]) {
+      if (ref == null) continue;
+      if (typeof ref !== 'string' || !photos.has(ref)) throw new BackupError(`Photo ${r.id} refers to ${String(ref)}, which is not in the backup – the backup is incomplete. Nothing was changed.`);
+    }
+    if (r.blobPath == null) throw new BackupError(`Photo ${r.id} has no image in the backup – the backup is incomplete. Nothing was changed.`);
+  }
   const current = await collect(db);
-  const identical = (await sha256Hex(canonicalJson(stripVolatile(current.data)))) === manifest.dataSha256;
-  return { manifest, counts: Object.fromEntries(DATA_STORES.map((s) => [s, (parsed.stores[s] ?? []).length])), identicalToCurrent: identical, data: parsed.stores, photos };
+  // identical-data check: new fingerprints from the JSON form; legacy ones the way they were made (in-memory rows)
+  const identical = manifest.canonicalVersion !== undefined
+    ? (await fingerprint(current.data, fpVersion)) === manifest.dataSha256
+    : (await sha256Hex(canonicalJson(stripVolatile(current.data, 1)))) === manifest.dataSha256 || (await sha256Hex(canonicalJson(stripVolatile(current.data, 2)))) === manifest.dataSha256;
+  return { manifest, counts: Object.fromEntries(DATA_STORES.map((s) => [s, (parsed.stores[s] ?? []).length])), identicalToCurrent: identical, data: parsed.stores, photos, fingerprintVerified };
 }
 
 type Rule = (v: unknown) => boolean;

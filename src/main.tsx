@@ -11,7 +11,9 @@ import { openDatabase } from './db/open';
 import { ensureSeed } from './db/seed';
 import { requestPersistence } from './features/settings/storage';
 import { initServiceWorker } from './pwa/update';
-import { maintenance } from './features/progress/recordsOps';
+import { maintainRecords, maintenance } from './features/progress/recordsOps';
+import { previousPerformance } from './features/workout/workoutOps';
+import { historyFor } from './features/workout/suggestionCtx';
 
 const root = createRoot(document.getElementById('root')!);
 
@@ -24,14 +26,23 @@ async function boot() {
   }
   try {
     await ensureSeed(r.db);
-    await maintenance(r.db); // Phase 3: purge discarded > 30 days, build PRs once
+    // purge discarded > 30 days, stale timer, frozen names – before the first screen; records afterwards (below)
+    await maintenance(r.db, { records: false });
   } catch (e) {
     root.render(<MantineProvider theme={theme} defaultColorScheme="dark"><RecoveryScreen error={e as Error} /></MantineProvider>);
     return;
   }
   void requestPersistence(r.db); // PWA-04 AC1 – result stored in settings
-  (window as unknown as { __weightDb?: unknown }).__weightDb = import.meta.env.DEV || new URLSearchParams(location.search).has('e2e') ? r.db : undefined;
+  const e2e = import.meta.env.DEV || new URLSearchParams(location.search).has('e2e');
+  (window as unknown as { __weightDb?: unknown }).__weightDb = e2e ? r.db : undefined;
+  // R-06: test hooks for the performance run (the real lookups, timed in the page)
+  (window as unknown as { __weightPerfApi?: unknown }).__weightPerfApi = e2e ? { previousPerformance, historyFor } : undefined;
   root.render(<StrictMode><App db={r.db} /></StrictMode>);
+  // R-05 / R-06: a records (re)build – e.g. the one-time rebuild after an update – must not delay start-up. Screens
+  // update live when it commits; until then the dirty marker / version keep it pending (it resumes on next start).
+  const rec = maintainRecords(r.db).then((x) => { (window as unknown as { __weightRecords?: string }).__weightRecords = x; });
+  (window as unknown as { __weightRecordsReady?: Promise<void> }).__weightRecordsReady = rec;
+  void rec.catch((e) => console.error('Records maintenance failed; it is retried on the next start.', e));
 }
 
 boot().catch((e) => root.render(<MantineProvider theme={theme} defaultColorScheme="dark"><RecoveryScreen error={e as Error} /></MantineProvider>));

@@ -30,20 +30,58 @@ const sortKey = (s: Pick<WorkoutSession, 'localDate' | 'startedAt'>) => `${s.loc
  */
 export async function previousPerformance(db: WeightDB, exerciseId: ID, before: Pick<WorkoutSession, 'id' | 'localDate' | 'startedAt'>): Promise<PreviousPerformance | null> {
   const ses = await db.sessionExercises.where('exerciseId').equals(exerciseId).toArray();
-  const sessions = await db.sessions.bulkGet([...new Set(ses.map((x) => x.sessionId))]);
-  const byId = new Map(sessions.filter((s): s is WorkoutSession => !!s).map((s) => [s.id, s]));
+  if (!ses.length) return null;
+  const bySession = new Map<ID, WorkoutSessionExercise[]>();
+  for (const x of ses) bySession.set(x.sessionId, [...(bySession.get(x.sessionId) ?? []), x]);
   const limit = sortKey(before);
-  // A-06: completed sets count whatever happened to the exercise afterwards (skipped remainder, replaced)
-  const candidates = ses
-    .map((x) => ({ se: x, s: byId.get(x.sessionId) }))
-    .filter((c): c is { se: WorkoutSessionExercise; s: WorkoutSession } => !!c.s && c.s.id !== before.id && c.s.status === 'completed' && sortKey(c.s) < limit)
-    .sort((a, b) => sortKey(b.s).localeCompare(sortKey(a.s)) || b.se.orderIndex - a.se.orderIndex);
   const found: { se: WorkoutSessionExercise; s: WorkoutSession; working: WorkoutSet[]; warm: WorkoutSet[]; failed: WorkoutSet[] }[] = [];
-  for (const c of candidates) {
+  // A-06: completed sets count whatever happened to the exercise afterwards (skipped remainder, replaced)
+  const candidatesOf = (list: WorkoutSession[]) => list
+    .filter((s) => s.id !== before.id && s.status === 'completed' && sortKey(s) < limit)
+    .flatMap((s) => (bySession.get(s.id) ?? []).map((se) => ({ se, s })))
+    .sort((a, b) => sortKey(b.s).localeCompare(sortKey(a.s)) || b.se.orderIndex - a.se.orderIndex);
+  // (plain loops, no inner async function: this also runs inside a caller's transaction – startWorkout)
+  let pending: { se: WorkoutSessionExercise; s: WorkoutSession }[] = [];
+  if (bySession.size <= 40) pending = candidatesOf((await db.sessions.bulkGet([...bySession.keys()])).filter((s): s is WorkoutSession => !!s));
+  else {
+    // NFR-PERF-04 (< 20 ms with 10 years): walk the workouts newest first by date and stop at the second hit,
+    // instead of loading every workout this exercise was ever in. Whole days at a time (several workouts can share
+    // a date). After ~200 workouts without enough hits, the rest are loaded directly.
+    const seen = new Set<ID>();
+    let offset = 0, page = 24, end = false;
+    while (!end && found.length < 2 && seen.size < 200) {
+      const batch = await db.sessions.where('localDate').belowOrEqual(before.localDate).reverse().offset(offset).limit(page).toArray();
+      if (!batch.length) { end = true; break; }
+      let use = batch;
+      if (batch.length === page) {
+        const lastDate = batch[batch.length - 1].localDate;
+        const cut = batch.filter((s) => s.localDate !== lastDate);
+        if (!cut.length) { page *= 2; continue; } // one date fills the page: read a bigger page
+        use = cut;
+      }
+      offset += use.length;
+      for (const s of use) seen.add(s.id);
+      for (const c of candidatesOf(use.filter((s) => bySession.has(s.id)))) {
+        const sets = (await db.sets.where('sessionExerciseId').equals(c.se.id).sortBy('orderIndex')).filter((x) => x.completed === 1);
+        const working = sets.filter((x) => x.setType !== 'warmup' && !isFailedAttempt(x));
+        const failed = sets.filter((x) => x.setType !== 'warmup' && isFailedAttempt(x));
+        if (working.length || failed.length) found.push({ ...c, working, warm: sets.filter((x) => x.setType === 'warmup'), failed });
+        if (found.length === 2) break;
+      }
+      page = Math.min(page * 2, 192);
+    }
+    if (!end && found.length < 2) {
+      const rest = [...bySession.keys()].filter((id) => !seen.has(id));
+      if (rest.length) pending = candidatesOf((await db.sessions.bulkGet(rest)).filter((s): s is WorkoutSession => !!s));
+    }
+  }
+  for (const c of pending) {
+    if (found.length === 2) break;
     const sets = (await db.sets.where('sessionExerciseId').equals(c.se.id).sortBy('orderIndex')).filter((x) => x.completed === 1);
     const working = sets.filter((x) => x.setType !== 'warmup' && !isFailedAttempt(x));
-    if (working.length) found.push({ ...c, working, warm: sets.filter((x) => x.setType === 'warmup'), failed: sets.filter((x) => x.setType !== 'warmup' && isFailedAttempt(x)) });
-    if (found.length === 2) break;
+    const failed = sets.filter((x) => x.setType !== 'warmup' && isFailedAttempt(x));
+    // R-01: a workout where every set failed is still "last time"
+    if (working.length || failed.length) found.push({ ...c, working, warm: sets.filter((x) => x.setType === 'warmup'), failed });
   }
   if (!found.length) return null;
   const [p, older] = found;
@@ -136,26 +174,29 @@ const newSet = (seId: ID, order: number, setType: SetType, t: string): WorkoutSe
   side: 'both', setTypeConfidence: 'recorded', createdAt: t, updatedAt: t,
 });
 
-/** Every change: activity timestamp; on a completed session also the "edited" marker and a PR recompute (HIST-03, BR-PR-05). */
-/** Inside a transaction that includes `sessions`: last activity of a running workout. */
-async function touchActive(db: WeightDB, sessionId: ID) {
-  const s = await db.sessions.get(sessionId);
-  if (s && s.status !== 'completed' && s.status !== 'discarded') { const t = nowIso(); await db.sessions.update(sessionId, { lastActivityAt: t, updatedAt: t }); }
-}
-/** After a change to an already logged workout: mark edited and rebuild that exercise's records. */
-async function touchCompleted(db: WeightDB, sessionId: ID, exerciseId?: ID) {
-  const s = await db.sessions.get(sessionId);
-  if (s?.status === 'completed') await touch(db, sessionId, exerciseId);
-}
+/** Tables of a set / exercise edit together with its bookkeeping (activity time, edited marker, records marker). */
+const editTables = (db: WeightDB) => [db.sets, db.sessionExercises, db.sessions, db.exercises, db.kv];
 
-async function touch(db: WeightDB, sessionId: ID, exerciseId?: ID) {
-  const t = nowIso();
+/**
+ * Inside an `editTables` transaction, in the SAME transaction as the change (S-01): a running workout gets its
+ * activity time; an already logged workout gets the "edited" marker and the records dirty marker (A-03, HIST-03).
+ * Returns the exercises whose records must be rebuilt after the transaction.
+ */
+async function noteChangeTx(db: WeightDB, sessionId: ID, exerciseId: ID): Promise<ID[]> {
   const s = await db.sessions.get(sessionId);
-  if (s?.status === 'completed') {
-    const ids = exerciseId ? [exerciseId] : await exercisesOfSession(db, sessionId);
-    await db.transaction('rw', db.sessions, db.kv, async () => { await db.sessions.update(sessionId, { editedAt: t, updatedAt: t }); await markRecordsDirty(db, ids); });
-    await recomputeRecords(db, ids);
-  } else await db.sessions.update(sessionId, { lastActivityAt: t, updatedAt: t });
+  if (!s || s.status === 'discarded') return [];
+  const t = nowIso();
+  if (s.status === 'completed') {
+    await db.sessions.update(sessionId, { editedAt: t, updatedAt: t });
+    await markRecordsDirty(db, [exerciseId]);
+    return [exerciseId];
+  }
+  await db.sessions.update(sessionId, { lastActivityAt: t, updatedAt: t });
+  return [];
+}
+/** BR-PR-05 after an edit of a logged workout; if this is interrupted the dirty marker makes start-up finish it. */
+async function rebuildAfter(db: WeightDB, ids: ID[]) {
+  if (ids.length) await recomputeRecords(db, ids);
 }
 
 /* ───────────── set editing (WO-04/05/06) ───────────── */
@@ -185,15 +226,21 @@ export function validateSetPatch(patch: SetPatch): SetPatch {
 export async function updateSet(db: WeightDB, setId: ID, patch: SetPatch) {
   let clean: SetPatch;
   try { clean = validateSetPatch(patch); } catch (e) { return Promise.reject(e); }
-  const se = await db.transaction('rw', db.sets, db.sessionExercises, db.sessions, async () => {
+  const ids = await db.transaction('rw', editTables(db), async () => {
     const set = await db.sets.get(setId);
     if (!set) throw new WorkoutError('Set not found.');
-    await db.sets.update(setId, { ...clean, updatedAt: nowIso() });
     const se = await db.sessionExercises.get(set.sessionExerciseId);
-    if (se) await touchActive(db, se.sessionId);
-    return se;
+    if (set.completed === 1) {
+      // a completed set must keep every value its exercise requires (0 reps stays allowed: a failed attempt)
+      const ex = se ? await db.exercises.get(se.exerciseId) : undefined;
+      const merged = { ...set, ...clean };
+      const measure = ex?.tracking === 'duration' || (!ex && set.durationSec != null && set.reps == null) ? 'duration' : 'reps';
+      completedValues(ex, merged, { weightKg: null, reps: null, durationSec: null }, measure);
+    }
+    await db.sets.update(setId, { ...clean, updatedAt: nowIso() });
+    return se ? noteChangeTx(db, se.sessionId, se.exerciseId) : [];
   });
-  if (se) await touchCompleted(db, se.sessionId, se.exerciseId);
+  await rebuildAfter(db, ids);
 }
 
 /**
@@ -233,7 +280,7 @@ export const isFailedAttempt = (s: Pick<WorkoutSet, 'completed' | 'reps' | 'dura
 export async function toggleSetComplete(db: WeightDB, setId: ID, ghost: { weightKg: number | null; reps: number | null; durationSec?: number | null }, measure: 'reps' | 'duration' = 'reps'): Promise<{ completed: boolean; startRest: boolean; restSec: number }> {
   // read + write in one transaction opened now → ordered after any edit made before this tap (A-05)
   // E-06: the set, the exercise status and the session's activity time change in ONE transaction (one screen update)
-  const { se, completed, set } = await db.transaction('rw', [db.sets, db.sessionExercises, db.exercises, db.kv, db.sessions], async () => {
+  const { se, completed, set, ids } = await db.transaction('rw', editTables(db), async () => {
     const set = await db.sets.get(setId);
     if (!set) throw new WorkoutError('Set not found.');
     const se = (await db.sessionExercises.get(set.sessionExerciseId))!;
@@ -244,18 +291,16 @@ export async function toggleSetComplete(db: WeightDB, setId: ID, ghost: { weight
       const cur = (await db.kv.get(REST_KEY))?.value as RestTimerState | undefined;
       if (cur?.setId === setId) await db.kv.delete(REST_KEY);
       await refreshExerciseStatus(db, se.id);
-      await touchActive(db, se.sessionId);
-      return { se, completed: false, set };
+      return { se, completed: false, set, ids: await noteChangeTx(db, se.sessionId, se.exerciseId) };
     }
     const ex = await db.exercises.get(se.exerciseId);
     const vals = completedValues(ex, set, ghost, measure);
     validateSetPatch(vals as SetPatch);
     await db.sets.update(setId, { ...vals, completed: 1, completedAt: t, updatedAt: t });
     await refreshExerciseStatus(db, se.id);
-    await touchActive(db, se.sessionId);
-    return { se, completed: true, set };
+    return { se, completed: true, set, ids: await noteChangeTx(db, se.sessionId, se.exerciseId) };
   });
-  await touchCompleted(db, se.sessionId, se.exerciseId);
+  await rebuildAfter(db, ids);
   const restSec = se.snapshot?.restSec ?? 90;
   if (!completed) return { completed: false, startRest: false, restSec: 0 };
   if (set.setType === 'warmup') return { completed: true, startRest: false, restSec };
@@ -292,31 +337,43 @@ async function refreshExerciseStatus(db: WeightDB, seId: ID) {
 }
 
 export async function addSet(db: WeightDB, seId: ID, setType: SetType = 'working'): Promise<WorkoutSet> {
-  const sets = await db.sets.where('sessionExerciseId').equals(seId).sortBy('orderIndex');
-  const last = sets[sets.length - 1];
-  const s = { ...newSet(seId, (last?.orderIndex ?? 0) + 1, setType, nowIso()), weightKg: last?.weightKg ?? null, reps: last?.reps ?? null, durationSec: last?.durationSec ?? null };
-  await db.sets.add(s);
-  await refreshExerciseStatus(db, seId);
-  const se = await db.sessionExercises.get(seId);
-  if (se) await touch(db, se.sessionId, se.exerciseId);
-  return s;
+  // S-01: the new set, the exercise status and the bookkeeping commit together (all or nothing)
+  const { s: added, ids } = await db.transaction('rw', editTables(db), async () => {
+    const se = await db.sessionExercises.get(seId);
+    if (!se) throw new WorkoutError('Exercise not found in session.');
+    const sets = await db.sets.where('sessionExerciseId').equals(seId).sortBy('orderIndex');
+    const last = sets[sets.length - 1];
+    const s = { ...newSet(seId, (last?.orderIndex ?? 0) + 1, setType, nowIso()), weightKg: last?.weightKg ?? null, reps: last?.reps ?? null, durationSec: last?.durationSec ?? null };
+    await db.sets.add(s);
+    await refreshExerciseStatus(db, seId);
+    return { s, ids: await noteChangeTx(db, se.sessionId, se.exerciseId) };
+  });
+  await rebuildAfter(db, ids);
+  return added;
 }
 
 /** Remove a set; returns it so the UI can offer undo (WO-05 AC3). */
 export async function removeSet(db: WeightDB, setId: ID): Promise<WorkoutSet> {
-  const set = await db.sets.get(setId);
-  if (!set) throw new WorkoutError('Set not found.');
-  await db.sets.delete(setId);
-  await refreshExerciseStatus(db, set.sessionExerciseId);
-  const se = await db.sessionExercises.get(set.sessionExerciseId);
-  if (se) await touch(db, se.sessionId, se.exerciseId);
+  const { set, ids } = await db.transaction('rw', editTables(db), async () => {
+    const set = await db.sets.get(setId);
+    if (!set) throw new WorkoutError('Set not found.');
+    await db.sets.delete(setId);
+    await refreshExerciseStatus(db, set.sessionExerciseId);
+    const se = await db.sessionExercises.get(set.sessionExerciseId);
+    return { set, ids: se ? await noteChangeTx(db, se.sessionId, se.exerciseId) : [] };
+  });
+  await rebuildAfter(db, ids);
   return set;
 }
 export async function restoreSet(db: WeightDB, set: WorkoutSet) {
-  await db.sets.put(set);
-  await refreshExerciseStatus(db, set.sessionExerciseId);
-  const se = await db.sessionExercises.get(set.sessionExerciseId);
-  if (se) await touch(db, se.sessionId, se.exerciseId);
+  const ids = await db.transaction('rw', editTables(db), async () => {
+    const se = await db.sessionExercises.get(set.sessionExerciseId);
+    if (!se) throw new WorkoutError('Exercise not found in session.');
+    await db.sets.put(set);
+    await refreshExerciseStatus(db, set.sessionExerciseId);
+    return noteChangeTx(db, se.sessionId, se.exerciseId);
+  });
+  await rebuildAfter(db, ids);
 }
 
 /**
@@ -324,8 +381,10 @@ export async function restoreSet(db: WeightDB, set: WorkoutSet) {
  * suggested change, snapped to achievable loads. A deload also removes one empty set.
  */
 export async function applySuggestion(db: WeightDB, seId: ID, sug: Pick<Suggestion, 'deltaKg' | 'factor' | 'snap' | 'repsTarget' | 'setsDelta'>, weights: WeightContext) {
+  // S-03: removing a set and filling the others is one transaction (all or nothing)
+  const ids = await db.transaction('rw', editTables(db), async () => {
   const se = await db.sessionExercises.get(seId);
-  if (!se) return;
+  if (!se) return [];
   const prev = se.snapshot?.previous;
   let sets = (await db.sets.where('sessionExerciseId').equals(seId).sortBy('orderIndex')).filter((s) => s.setType !== 'warmup');
   if (sug.setsDelta && sug.setsDelta < 0) {
@@ -341,7 +400,9 @@ export async function applySuggestion(db: WeightDB, seId: ID, sug: Pick<Suggesti
     await db.sets.update(s.id, { weightKg: w, reps: sug.repsTarget ?? s.reps, updatedAt: nowIso() });
   }
   await refreshExerciseStatus(db, seId);
-  await touch(db, se.sessionId, se.exerciseId);
+  return noteChangeTx(db, se.sessionId, se.exerciseId);
+  });
+  await rebuildAfter(db, ids);
 }
 
 /* ───────────── exercise-level actions (WO-07/08/13/14) ───────────── */
@@ -351,27 +412,41 @@ export async function applySuggestion(db: WeightDB, seId: ID, sug: Pick<Suggesti
  * sets stay valid performance (status completed, `skippedRemaining`). With nothing done it is skipped.
  */
 export async function skipExercise(db: WeightDB, seId: ID, skip = true) {
-  await db.transaction('rw', db.sessionExercises, db.sets, async () => {
+  const ids = await db.transaction('rw', editTables(db), async () => {
+    const se = await db.sessionExercises.get(seId);
+    if (!se) return [];
     const done = await db.sets.where('sessionExerciseId').equals(seId).filter((x) => x.completed === 1).count();
     if (skip) await db.sessionExercises.update(seId, done ? { status: 'completed', skippedRemaining: true, updatedAt: nowIso() } : { status: 'skipped', skippedRemaining: false, updatedAt: nowIso() });
-    else await db.sessionExercises.update(seId, { status: 'pending', skippedRemaining: false, updatedAt: nowIso() });
+    else { await db.sessionExercises.update(seId, { status: 'pending', skippedRemaining: false, updatedAt: nowIso() }); await refreshExerciseStatus(db, seId); }
+    return noteChangeTx(db, se.sessionId, se.exerciseId);
   });
-  if (!skip) await refreshExerciseStatus(db, seId);
-  const se = await db.sessionExercises.get(seId);
-  if (se) await touch(db, se.sessionId, se.exerciseId);
+  await rebuildAfter(db, ids);
 }
 
 /** BR-SES-10: replacement gets its own previous performance; original marked replaced. */
-export async function replaceExercise(db: WeightDB, seId: ID, newExerciseId: ID): Promise<WorkoutSessionExercise> {
-  const se = await db.sessionExercises.get(seId);
-  if (!se) throw new WorkoutError('Exercise not found in session.');
-  const s = (await db.sessions.get(se.sessionId))!;
-  const { previous: _ignored, ...targets } = se.snapshot ?? {};
-  void _ignored;
-  const rep = await addExerciseToSession(db, s, newExerciseId, se.orderIndex + 0.5, targets, se.supersetGroup);
-  await db.sessionExercises.update(seId, { status: 'replaced', replacedById: rep.id, updatedAt: nowIso() });
-  await normalizeOrder(db, s.id);
-  return rep;
+/**
+ * WO-08 replace. R-02: creating the replacement, marking the original replaced and renumbering happen in ONE
+ * transaction (all or nothing, serialised against a second tab). Idempotent: repeating the same replacement returns
+ * the existing one; replacing an already replaced exercise with something else is refused.
+ */
+export function replaceExercise(db: WeightDB, seId: ID, newExerciseId: ID): Promise<WorkoutSessionExercise> {
+  return db.transaction('rw', buildTables(db), async () => {
+    const se = await db.sessionExercises.get(seId);
+    if (!se) throw new WorkoutError('Exercise not found in session.');
+    if (se.status === 'replaced') {
+      const existing = se.replacedById ? await db.sessionExercises.get(se.replacedById) : undefined;
+      if (existing && existing.exerciseId === newExerciseId) return existing; // retry / second tap
+      throw new WorkoutError('This exercise has already been replaced.');
+    }
+    const s = await db.sessions.get(se.sessionId);
+    if (!s) throw new WorkoutError('Session not found.');
+    const { previous: _ignored, ...targets } = se.snapshot ?? {};
+    void _ignored;
+    const rep = await addExerciseTx(db, s, newExerciseId, se.orderIndex + 0.5, targets, se.supersetGroup);
+    await db.sessionExercises.update(seId, { status: 'replaced', replacedById: rep.id, updatedAt: nowIso() });
+    await normalizeOrder(db, s.id);
+    return (await db.sessionExercises.get(rep.id))!;
+  });
 }
 
 export async function addExercise(db: WeightDB, sessionId: ID, exerciseId: ID): Promise<WorkoutSessionExercise> {
@@ -383,11 +458,14 @@ export async function addExercise(db: WeightDB, sessionId: ID, exerciseId: ID): 
 }
 
 export async function moveExercise(db: WeightDB, sessionId: ID, seId: ID, dir: -1 | 1) {
-  const list = (await db.sessionExercises.where('sessionId').equals(sessionId).toArray()).sort((a, b) => a.orderIndex - b.orderIndex);
-  const i = list.findIndex((x) => x.id === seId), j = i + dir;
-  if (i < 0 || j < 0 || j >= list.length) return;
-  [list[i], list[j]] = [list[j], list[i]];
-  await db.transaction('rw', db.sessionExercises, async () => { for (const [k, x] of list.entries()) await db.sessionExercises.update(x.id, { orderIndex: k + 1 }); });
+  // read and renumber in one transaction, so a move in another tab in between cannot be undone or duplicated
+  await db.transaction('rw', db.sessionExercises, async () => {
+    const list = (await db.sessionExercises.where('sessionId').equals(sessionId).toArray()).sort((a, b) => a.orderIndex - b.orderIndex);
+    const i = list.findIndex((x) => x.id === seId), j = i + dir;
+    if (i < 0 || j < 0 || j >= list.length) return;
+    [list[i], list[j]] = [list[j], list[i]];
+    for (const [k, x] of list.entries()) if (x.orderIndex !== k + 1) await db.sessionExercises.update(x.id, { orderIndex: k + 1 });
+  });
 }
 
 async function normalizeOrder(db: WeightDB, sessionId: ID) {
@@ -418,26 +496,32 @@ export async function setCardio(db: WeightDB, seId: ID, patch: WorkoutSessionExe
     const [lo, hi] = lim[k] ?? [0, 1e6];
     if (typeof v !== 'number' || !Number.isFinite(v) || v < lo || v > hi) throw new WorkoutError(`${k} must be a number between ${lo} and ${hi}.`);
   }
-  await db.transaction('rw', db.sessionExercises, async () => {
+  const ids = await db.transaction('rw', editTables(db), async () => {
     const se = await db.sessionExercises.get(seId);
-    if (!se) return;
+    if (!se) return [];
     const cardio = { ...(se.cardio ?? {}), ...patch };
     for (const k of Object.keys(cardio) as (keyof typeof cardio)[]) if (cardio[k] === undefined) delete cardio[k];
     await db.sessionExercises.update(seId, { cardio, ...(done === undefined ? {} : { status: done ? 'completed' : 'pending' }), updatedAt: nowIso() });
+    // cardio minutes / distance count toward records (duration, distance) – a logged workout is marked like a set edit
+    return noteChangeTx(db, se.sessionId, se.exerciseId);
   });
+  await rebuildAfter(db, ids);
 }
 
 /* ───────────── pause / finish / discard (WO-10, BR-SES-06/07/08/09) ───────────── */
 
-export async function pauseSession(db: WeightDB, id: ID, pause: boolean) {
-  const s = await db.sessions.get(id);
-  if (!s) return;
-  const t = nowIso();
-  if (pause && s.status === 'active') await db.sessions.update(id, { status: 'paused', pausedAt: t, updatedAt: t });
-  if (!pause && s.status === 'paused') {
-    const extra = s.pausedAt ? Date.now() - new Date(s.pausedAt).getTime() : 0;
-    await db.sessions.update(id, { status: 'active', pausedMs: s.pausedMs + extra, pausedAt: null, updatedAt: t });
-  }
+export function pauseSession(db: WeightDB, id: ID, pause: boolean): Promise<void> {
+  // read-modify-write in one transaction: a double tap (or two tabs) cannot add the paused time twice
+  return db.transaction('rw', db.sessions, async () => {
+    const s = await db.sessions.get(id);
+    if (!s) return;
+    const t = nowIso();
+    if (pause && s.status === 'active') await db.sessions.update(id, { status: 'paused', pausedAt: t, updatedAt: t });
+    if (!pause && s.status === 'paused') {
+      const extra = s.pausedAt ? Date.now() - new Date(s.pausedAt).getTime() : 0;
+      await db.sessions.update(id, { status: 'active', pausedMs: s.pausedMs + extra, pausedAt: null, updatedAt: t });
+    }
+  });
 }
 
 /** Elapsed training time in ms (BR-SES-08). */
@@ -604,7 +688,9 @@ export function restRemaining(t: RestTimerState, now = Date.now()): number {
 export async function startRest(db: WeightDB, st: Omit<RestTimerState, 'startedAt' | 'pausedAt' | 'pausedTotalMs'>, now = Date.now()) {
   await db.kv.put({ key: REST_KEY, value: { ...st, startedAt: now, pausedAt: null, pausedTotalMs: 0 } satisfies RestTimerState });
 }
-export async function adjustRest(db: WeightDB, action: 'plus' | 'minus' | 'pause' | 'resume' | 'restart' | 'skip', now = Date.now()) {
+export function adjustRest(db: WeightDB, action: 'plus' | 'minus' | 'pause' | 'resume' | 'restart' | 'skip', now = Date.now()): Promise<void> {
+  // S-02: read-modify-write in one transaction opened at the tap, so quick consecutive taps all count
+  return db.transaction('rw', db.kv, async () => {
   const cur = (await db.kv.get(REST_KEY))?.value as RestTimerState | undefined;
   if (!cur) return;
   if (action === 'skip') { await db.kv.delete(REST_KEY); return; }
@@ -615,6 +701,7 @@ export async function adjustRest(db: WeightDB, action: 'plus' | 'minus' | 'pause
   if (action === 'resume' && cur.pausedAt) next = { ...next, pausedTotalMs: cur.pausedTotalMs + (now - cur.pausedAt), pausedAt: null };
   if (action === 'restart') next = { ...next, startedAt: now, pausedAt: null, pausedTotalMs: 0 };
   await db.kv.put({ key: REST_KEY, value: next });
+  });
 }
 
 /* ───────────── personal bests (WO-02 PR badge, WO-10 summary) ───────────── */

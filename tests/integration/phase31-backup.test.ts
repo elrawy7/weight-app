@@ -25,6 +25,11 @@ async function tamper(blob: Blob, edit: (data: { format: string; schemaVersion: 
   const data = JSON.parse(await zip.file('data.json')!.async('string'));
   const manifest = JSON.parse(await zip.file('manifest.json')!.async('string'));
   edit(data, manifest);
+  // keep the archive internally consistent (fingerprint and counts re-signed) so only the check under test can refuse it
+  if (!raw && data && data.stores && typeof data.stores === 'object') {
+    if (!('counts' in manifest && (manifest as { _keepCounts?: boolean })._keepCounts)) manifest.counts = Object.fromEntries(Object.entries(data.stores).map(([k, v]) => [k, Array.isArray(v) ? v.length : 0]));
+    try { manifest.dataSha256 = await B.fingerprint(data.stores as Record<string, unknown[]>); manifest.canonicalVersion = B.CANONICAL_VERSION; } catch { /* rows that cannot be fingerprinted */ }
+  }
   const text = raw ?? JSON.stringify(data);
   zip.file('data.json', text);
   manifest.files['data.json'] = await sha256Hex(text);

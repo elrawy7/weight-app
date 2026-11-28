@@ -18,7 +18,7 @@ export interface RecentSet { weightKg: number | null; reps: number | null; rpe?:
  * One past performance (successful completed working sets only), newest first in `recent`.
  * `planned` = working sets planned in that workout (after any intentional change); `failed` = 0-rep attempts.
  */
-export interface RecentPerf { localDate: string; sets: RecentSet[]; painScore: number | null; planned?: number; failed?: number }
+export interface RecentPerf { localDate: string; sets: RecentSet[]; painScore: number | null; planned?: number; failed?: number; /** R-01: the failed attempts themselves (load used). */ failedSets?: RecentSet[] }
 
 export type SuggestionKind = 'increase' | 'more_reps' | 'hold' | 'reduce' | 'deload_break' | 'deload';
 export interface Suggestion {
@@ -143,13 +143,18 @@ export function suggest(a: SuggestArgs): Suggestion | null {
   const prev = a.recent[0];
   const lm = a.exercise.loadMode;
   if (strategy === 'manual') return null; // PO-04 / SET-03 AC2
-  if (!prev || !prev.sets.length || a.exercise.status === 'unresolved') return null; // BR-PO-12, first time
+  if (!prev || a.exercise.status === 'unresolved') return null; // BR-PO-12, first time
   if (lm === 'none' || lm === 'band') return null;
+  // R-01: the LATEST attempt decides – also when nothing was completed (every set failed, or only pain was recorded)
+  const failedSets = prev.failedSets ?? [];
+  const nothingDone = !prev.sets.length;
+  if (nothingDone && !failedSets.length && prev.painScore == null) return null;
+  const lastGood = a.recent.find((r) => r.sets.length);
   const assist = isAssist(lm);
   const inc = Math.max(0, a.weights.incrementKg) * Math.min(2, Math.max(1, a.incrementSteps ?? 1));
   const reps = prev.sets.map((s) => s.reps ?? 0);
   const fmt = reps.join('/');
-  const ref = refLoad(prev.sets, lm);
+  const ref = refLoad(prev.sets.length ? prev.sets : failedSets.length ? failedSets : lastGood?.sets ?? [], lm);
   const range = parseRepRange(a.targetReps);
   const days = diffDays(a.today, prev.localDate);
   const done = prev.sets.length;
@@ -159,8 +164,11 @@ export function suggest(a: SuggestArgs): Suggestion | null {
 
   // B-05: the facts behind every suggestion
   const weights = [...new Set(prev.sets.map((s) => s.weightKg ?? 0))];
+  const ago = days === 0 ? 'today' : days === 1 ? '1 day ago' : `${days} days ago`;
   const factors: string[] = [
-    `Last time (${days === 0 ? 'today' : days === 1 ? '1 day ago' : `${days} days ago`}): ${weights.length === 1 ? `${fmt} @ ${kgTxt(weights[0])}${assist ? ' assistance' : ''}` : prev.sets.map((s) => `${s.weightKg ?? 0}×${s.reps ?? 0}`).join(', ')}`,
+    nothingDone
+      ? `Last time (${ago}): ${failedSets.length ? `all ${failed} attempt${failed > 1 ? 's' : ''} failed at ${kgTxt(ref)}${assist ? ' assistance' : ''}` : 'no set completed'}`
+      : `Last time (${ago}): ${weights.length === 1 ? `${fmt} @ ${kgTxt(weights[0])}${assist ? ' assistance' : ''}` : prev.sets.map((s) => `${s.weightKg ?? 0}×${s.reps ?? 0}`).join(', ')}`,
     `${done} of ${planned} planned sets completed${failed ? ` (${failed} failed attempt${failed > 1 ? 's' : ''})` : ''}`,
   ];
   if (range) factors.push(`Target ${range.min === range.max ? range.min : `${range.min}–${range.max}`} reps`);
@@ -185,10 +193,26 @@ export function suggest(a: SuggestArgs): Suggestion | null {
   };
   const mk = (s: Omit<Suggestion, 'factors'>): Suggestion => ({ ...s, factors });
 
+  // R-01 / BR-PO-15: every attempt failed last time → one step easier (pain makes it more cautious, never less)
+  if (nothingDone && failedSets.length) {
+    const e = stepLoad(-1);
+    const pain = prev.painScore != null && prev.painScore >= 4 ? ` Pain ${prev.painScore}/10 – ${a.alternativeName ? `consider ${a.alternativeName}` : 'consider the knee-friendly swap'}.` : '';
+    if (!changed(e.t) || (assist ? e.t < ref : e.t > ref)) {
+      factors.push(assist ? `Most assistance available: ${kgTxt(ref)}` : `Lightest available load: ${kgTxt(ref)}`);
+      return mk({ kind: 'hold', rule: 'BR-PO-15', deltaKg: 0, snap: 'nearest', topKg: ref, alternative: a.alternativeName,
+        message: `All ${failed} attempt${failed > 1 ? 's' : ''} failed last time and nothing ${assist ? 'with more assistance' : 'lighter'} is available – aim for fewer reps with good form.${pain}` });
+    }
+    return mk({ kind: 'reduce', rule: 'BR-PO-15', deltaKg: e.t - ref, snap: e.snap, topKg: e.t, alternative: a.alternativeName,
+      message: `All ${failed} attempt${failed > 1 ? 's' : ''} at ${kgTxt(ref)} failed last time – ${assist ? 'add assistance' : 'reduce'} to ${kgTxt(e.t)}.${pain}` });
+  }
   // BR-PO-01 pain gate
   if (prev.painScore != null && prev.painScore >= 4) {
     return mk({ kind: 'hold', rule: 'BR-PO-01', deltaKg: 0, snap: 'nearest', topKg: ref || undefined, alternative: a.alternativeName,
       message: `Pain ${prev.painScore}/10 last time – no increase. Hold the ${loadWord}${a.alternativeName ? ` or use ${a.alternativeName}` : ' or use the knee-friendly swap'}.` });
+  }
+  if (nothingDone) {
+    return mk({ kind: 'hold', rule: 'BR-PO-15', deltaKg: 0, snap: 'nearest', topKg: ref || undefined,
+      message: `No set was completed last time – repeat ${ref ? kgTxt(ref) : 'the last load'}${assist ? ' assistance' : ''} before progressing.` });
   }
   // BR-PO-02 / 03 long breaks → easier
   if (days >= 14 && (ref > 0 || assist)) {

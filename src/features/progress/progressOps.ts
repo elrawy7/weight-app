@@ -10,7 +10,7 @@ import { suggest, isStalled } from '../../domain/progression';
 import { resolveIncrement } from '../../domain/rounding';
 import { latestBodyweight, recentPerfs, weightContext, deloadState } from '../workout/suggestionCtx';
 import { parentList, parentName } from './muscleNames';
-import { performancesOf, SESSION_KEY } from './recordsOps';
+import { pagedAll, performancesOf, SESSION_KEY } from './recordsOps';
 
 export interface ProgressRow { ex: Exercise; sessions: number; last: ISODate; improvementPct: number | null }
 
@@ -96,7 +96,7 @@ export async function dashboard(db: WeightDB, today: ISODate): Promise<Dashboard
   const settings = await getSettings(db);
   const program = await R.activeProgram(db);
   const schedule = program ? await db.schedules.where('programId').equals(program.id).first() : undefined;
-  const completed = await db.sessions.where('status').equals('completed').toArray();
+  const completed = (await pagedAll(db.sessions)).filter((s) => s.status === 'completed'); // R-06: short reads, a tap goes first
   const doneDates = new Set(completed.map((s) => s.localDate));
   const wk = weekBounds(today, settings.weekStartsOn);
   const comp = completion(schedule, program?.weeks ?? [], wk.start, wk.end, doneDates);
@@ -141,7 +141,7 @@ export async function recommendations(db: WeightDB, today: ISODate, max = 3): Pr
 
   // exercises done in the last 21 days, with the targets they were done against
   const since = addDays(today, -21);
-  const sessions = (await db.sessions.where('status').equals('completed').toArray()).filter((s) => s.localDate >= since);
+  const sessions = (await db.sessions.where('localDate').aboveOrEqual(since).toArray()).filter((s) => s.status === 'completed'); // R-06: 3 weeks only
   const ses = sessions.length ? await db.sessionExercises.where('sessionId').anyOf(sessions.map((s) => s.id)).toArray() : [];
   const latestTarget = new Map<ID, { reps?: string; date: string }>();
   const dateOf = new Map(sessions.map((s) => [s.id, s.localDate]));
@@ -152,7 +152,7 @@ export async function recommendations(db: WeightDB, today: ISODate, max = 3): Pr
   }
   const ids = [...latestTarget.keys()];
   const exs = new Map((await db.exercises.bulkGet(ids)).filter((e): e is Exercise => !!e).map((e) => [e.id, e]));
-  const recent = await recentPerfs(db, ids, { id: '__none__', localDate: addDays(today, 1), startedAt: null });
+  const recent = await recentPerfs(db, ids, { id: '__none__', localDate: addDays(today, 1), startedAt: null }, { from: addDays(today, -365) }); // R-06
   const bodyweightKg = (await latestBodyweight(db)) ?? undefined;
   const ready: Recommendation[] = [];
   for (const id of ids) {
