@@ -4,7 +4,7 @@ import { nowIso } from '../../domain/dates';
 import { uuidv7 } from '../../domain/uuid';
 import { parseYoutubeUrl } from '../../domain/youtube';
 import { matches } from '../../domain/search';
-import { recomputeRecords } from '../progress/recordsOps';
+import { markRecordsDirty, recomputeRecords } from '../progress/recordsOps';
 
 export class LibraryError extends Error {}
 
@@ -91,7 +91,7 @@ export async function mergeExercises(db: WeightDB, fromId: string, intoId: strin
 
 async function mergeInner(db: WeightDB, fromId: string, intoId: string): Promise<{ movedRows: number; movedSessionExercises: number }> {
   if (fromId === intoId) throw new LibraryError('Choose two different exercises.');
-  return db.transaction('rw', [db.exercises, db.templateExercises, db.sessionExercises, db.personalRecords, db.exerciseAlternatives, db.templates], async () => {
+  return db.transaction('rw', [db.exercises, db.templateExercises, db.sessionExercises, db.personalRecords, db.exerciseAlternatives, db.templates, db.kv], async () => {
     const from = await db.exercises.get(fromId), into = await db.exercises.get(intoId);
     if (!from || !into) throw new LibraryError('Exercise not found.');
     if (from.loadMode !== into.loadMode) throw new LibraryError('These exercises use different load modes, so their weights are not comparable and cannot be merged.');
@@ -104,6 +104,8 @@ async function mergeInner(db: WeightDB, fromId: string, intoId: string): Promise
       aliases: [...new Set([...into.aliases, from.name, ...from.aliases])], aliasesLower: [...new Set([...into.aliasesLower, ...from.aliasesLower, from.name.toLowerCase()])], updatedAt: t,
     });
     await db.exercises.update(fromId, { isArchived: 1, status: 'archived', mergedInto: intoId, updatedAt: t });
+    // A-03 / R-04: the records rebuild is due in the same transaction – an interrupted rebuild is finished at start-up
+    await markRecordsDirty(db, [fromId, intoId]);
     return { movedRows, movedSessionExercises };
   });
 }

@@ -224,6 +224,19 @@ export async function recomputeRecords(db: WeightDB, exerciseIds: ID[] | null = 
   });
 }
 
+/**
+ * Settings: a different e1RM formula changes every stored e1RM. The setting and "records must be rebuilt" (version
+ * cleared) change in one transaction, so an interrupted rebuild is finished at the next start (R-04/R-05).
+ */
+export async function changeE1rmFormula(db: WeightDB, f: AppSettingsE1rm): Promise<void> {
+  await db.transaction('rw', db.settings, db.kv, async () => {
+    await db.settings.update('app', { e1rmFormula: f, updatedAt: new Date().toISOString() });
+    await db.kv.delete('recordsVersion');
+  });
+  await recomputeRecords(db);
+}
+type AppSettingsE1rm = Awaited<ReturnType<typeof getSettings>>['e1rmFormula'];
+
 /** Exercises touched by a session (for targeted recompute). */
 export async function exercisesOfSession(db: WeightDB, sessionId: ID): Promise<ID[]> {
   return [...new Set((await db.sessionExercises.where('sessionId').equals(sessionId).toArray()).map((x) => x.exerciseId))];

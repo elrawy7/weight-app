@@ -13,7 +13,7 @@ import { isStandalone, speechSupported, wakeLockSupported } from '../../pwa/plat
 import { WEEKDAYS, type ThemePref, type Weekday } from '../../db/types';
 import { STRATEGIES, formatPlates, parsePlates } from '../../domain/progression';
 import type { AppSettings } from '../../db/types';
-import { recomputeRecords } from '../progress/recordsOps';
+import { changeE1rmFormula } from '../progress/recordsOps';
 
 declare const __APP_VERSION__: string;
 declare const __BUILD_TIME__: string;
@@ -87,7 +87,7 @@ export function SettingsPage() {
           <div><Text fz="sm" fw={500} mb={4}>{t('set.incrementSteps')}</Text>
             <SegmentedControl fullWidth data={[{ value: '1', label: t('set.oneStep') }, { value: '2', label: t('set.twoSteps') }]} value={String(s.incrementSteps)} onChange={(v) => set({ incrementSteps: Number(v) })} data-testid="set-steps" /></div>
           <Select label={t('set.e1rm')} data={[{ value: 'epley', label: t('set.epley') }, { value: 'brzycki', label: t('set.brzycki') }]} value={s.e1rmFormula} allowDeselect={false}
-            onChange={(v) => { if (v) void saveSettings(db, { e1rmFormula: v as AppSettings['e1rmFormula'] }).then(() => recomputeRecords(db)); }} data-testid="set-e1rm" />
+            onChange={(v) => { if (v) void changeE1rmFormula(db, v as AppSettings['e1rmFormula']); }} data-testid="set-e1rm" />
           <Group grow>
             <NumberInput label={t('set.deloadPct')} suffix=" %" min={0} max={40} value={s.deloadPct} onChange={(v) => set({ deloadPct: Math.min(40, Math.max(0, Number(v) || 0)) })} />
             <NumberInput label={t('set.deloadSets')} min={0} max={3} value={s.deloadSets} onChange={(v) => set({ deloadSets: Math.min(3, Math.max(0, Number(v) || 0)) })} />

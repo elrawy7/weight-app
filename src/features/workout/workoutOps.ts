@@ -2,7 +2,6 @@
  * Active workout logic (Phase 2 core): WO-01…17, BR-PP, BR-SES, BR-PO, PROG-06.
  * All writes go straight to IndexedDB (BR-SES-02 – no save button).
  */
-import Dexie from 'dexie';
 import type { WeightDB } from '../../db/schema';
 import type {
   Exercise, ID, ISODate, PreviousPerformance, PreviousSet, SetType, WorkoutSession, WorkoutSessionExercise, WorkoutSet,
@@ -29,12 +28,9 @@ const sortKey = (s: Pick<WorkoutSession, 'localDate' | 'startedAt'>) => `${s.loc
  * BR-PP-01/02/07: latest completed (not discarded) session BEFORE `before` that has at least one completed working set
  * of the exercise. Program/template ignored (cross-program).
  */
-export function previousPerformance(db: WeightDB, exerciseId: ID, before: Pick<WorkoutSession, 'id' | 'localDate' | 'startedAt'>): Promise<PreviousPerformance | null> {
-  // one read transaction for all its reads (inside startWorkout it joins that transaction)
-  if (Dexie.currentTransaction) return previousPerformanceTx(db, exerciseId, before);
-  return db.transaction('r', [db.sessionExercises, db.sessions, db.sets, db.templates], () => previousPerformanceTx(db, exerciseId, before));
-}
-async function previousPerformanceTx(db: WeightDB, exerciseId: ID, before: Pick<WorkoutSession, 'id' | 'localDate' | 'startedAt'>): Promise<PreviousPerformance | null> {
+export async function previousPerformance(db: WeightDB, exerciseId: ID, before: Pick<WorkoutSession, 'id' | 'localDate' | 'startedAt'>): Promise<PreviousPerformance | null> {
+  // (not wrapped in one read transaction: measured on CI, requests inside one transaction are served one after
+  // another – 34 ms – while separate parallel reads took 26 ms)
   // NFR-PERF-04 (< 20 ms with 10 years): few round trips to the database – the exercise's entries and the newest
   // workouts are read together, then the sets of several candidates at once – and only the newest workouts are read
   const newest = (offset: number, n: number) => db.sessions.where('localDate').belowOrEqual(before.localDate).reverse().offset(offset).limit(n).toArray();

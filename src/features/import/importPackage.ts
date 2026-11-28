@@ -8,7 +8,7 @@ import type * as T from '../../db/types';
 import { canonicalJson, sha256Hex } from '../../domain/hash';
 import { nowIso } from '../../domain/dates';
 import { muscleGroups } from '../../seed/exercises';
-import { recomputeRecords } from '../progress/recordsOps';
+import { markRecordsDirty, recomputeRecords } from '../progress/recordsOps';
 
 const num = z.number().nullable();
 const SetZ = z.object({ order: z.number(), setType: z.enum(['warmup', 'working', 'drop', 'failure']), setTypeConfidence: z.enum(['recorded', 'assumed']), weightKg: num, reps: num, completed: z.boolean(), rpe: num, rawCell: z.string() });
@@ -108,6 +108,9 @@ export async function applyImport(db: WeightDB, pkg: ImportPackage, fileName: st
   const prog = p.program;
 
   await db.transaction('rw', db.tables, async () => {
+    // R-05: the records must be rebuilt from the imported history – recorded in the same transaction, so an
+    // interrupted rebuild is finished at the next start (maintenance rebuilds when the version is missing)
+    await db.kv.delete('recordsVersion');
     // profile – only fill fields that are not set yet; never overwrite what the user changed in the app
     const prof = await db.profile.get('me');
     const fromNotion: T.UserProfile = {
@@ -225,7 +228,7 @@ export async function resolveExercise(db: WeightDB, provisionalId: string, targe
 
 async function resolveExerciseInner(db: WeightDB, provisionalId: string, targetId: string | null): Promise<T.MigrationDecision> {
   const t = nowIso();
-  return db.transaction('rw', [db.exercises, db.templateExercises, db.sessionExercises, db.sets, db.migrations, db.templates], async () => {
+  return db.transaction('rw', [db.exercises, db.templateExercises, db.sessionExercises, db.sets, db.migrations, db.templates, db.kv], async () => {
     const prov = await db.exercises.get(provisionalId);
     if (!prov || prov.status !== 'unresolved') throw new ImportError('This exercise is not waiting for a decision.');
     let affectedRows = 0, affectedSets = 0;
@@ -249,6 +252,7 @@ async function resolveExerciseInner(db: WeightDB, provisionalId: string, targetI
     const recs = await db.migrations.toArray();
     const rec = recs.find((r) => r.unresolved.some((u) => u.provisionalId === provisionalId));
     if (rec) await db.migrations.update(rec.id, { decisions: [...rec.decisions.filter((d) => d.provisionalId !== provisionalId || (targetId === null && d.mappedTo !== null)), decision] });
+    if (targetId) await markRecordsDirty(db, [provisionalId, targetId]); // R-04: rebuild due, in the same transaction
     return decision;
   });
 }

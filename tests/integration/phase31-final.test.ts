@@ -12,7 +12,8 @@ import { getSettings } from '../../src/db/defaults';
 import * as W from '../../src/features/workout/workoutOps';
 import * as B from '../../src/features/backup/backup';
 import { historyFor, weightContext } from '../../src/features/workout/suggestionCtx';
-import { maintenance, recomputeRecords, RECORDS_VERSION } from '../../src/features/progress/recordsOps';
+import { changeE1rmFormula, dirtyExercises, maintenance, recomputeRecords, RECORDS_VERSION } from '../../src/features/progress/recordsOps';
+import { mergeExercises } from '../../src/features/library/libraryOps';
 import { suggest } from '../../src/domain/progression';
 import { sha256Hex } from '../../src/domain/hash';
 
@@ -321,6 +322,28 @@ describe('S – similar transaction-integrity issues', () => {
     await expect(W.applySuggestion(db, se.id, { deltaKg: -5, snap: 'down', setsDelta: -1 }, weightContext(ex, 2.5, settings))).rejects.toThrow('crash');
     vi.restoreAllMocks();
     expect(await setsOf(db, se.id)).toEqual(before);
+  });
+  it('S-06 merging exercises: an interrupted records rebuild is finished at start-up', async () => {
+    await logWorkout(db, '2026-11-03', { [BENCH]: [[55, 10]] });
+    await logWorkout(db, '2026-11-10', { [BENCH]: [[62.5, 10]] });
+    await maintenance(db); // records built (version stored)
+    vi.spyOn(db.personalRecords, 'bulkPut').mockImplementation(() => { throw new Error('crash'); });
+    await expect(mergeExercises(db, BENCH, 'barbell_curl')).rejects.toThrow('crash');
+    vi.restoreAllMocks();
+    expect(await dirtyExercises(db)).toEqual(expect.arrayContaining([BENCH, 'barbell_curl']));
+    expect((await maintenance(db)).recomputed).toBe('dirty');
+    expect((await db.personalRecords.where('exerciseId').equals('barbell_curl').toArray()).some((r) => r.type === 'max_weight' && r.value === 62.5)).toBe(true);
+  });
+  it('S-07 changing the e1RM formula: an interrupted rebuild is finished at start-up', async () => {
+    await logWorkout(db, '2026-11-03', { [BENCH]: [[55, 10]] });
+    await logWorkout(db, '2026-11-10', { [BENCH]: [[62.5, 10]] });
+    vi.spyOn(db.personalRecords, 'bulkPut').mockImplementation(() => { throw new Error('crash'); });
+    await expect(changeE1rmFormula(db, 'brzycki')).rejects.toThrow('crash');
+    vi.restoreAllMocks();
+    expect((await getSettings(db)).e1rmFormula).toBe('brzycki');
+    expect((await db.kv.get('recordsVersion'))?.value).toBeUndefined();
+    expect((await maintenance(db)).recomputed).toBe('all');
+    expect((await db.kv.get('recordsVersion'))?.value).toBe(RECORDS_VERSION);
   });
   it('S-04 pause / resume pressed twice quickly count the pause once', async () => {
     const s = await next(db, '2026-11-24');
