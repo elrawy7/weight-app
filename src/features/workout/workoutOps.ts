@@ -29,7 +29,11 @@ const sortKey = (s: Pick<WorkoutSession, 'localDate' | 'startedAt'>) => `${s.loc
  * of the exercise. Program/template ignored (cross-program).
  */
 export async function previousPerformance(db: WeightDB, exerciseId: ID, before: Pick<WorkoutSession, 'id' | 'localDate' | 'startedAt'>): Promise<PreviousPerformance | null> {
-  const ses = await db.sessionExercises.where('exerciseId').equals(exerciseId).toArray();
+  // NFR-PERF-04 (< 20 ms with 10 years): few round trips to the database – the exercise's entries and the newest
+  // workouts are read together, then the sets of several candidates at once – and only the newest workouts are read
+  const newest = (offset: number, n: number) => db.sessions.where('localDate').belowOrEqual(before.localDate).reverse().offset(offset).limit(n).toArray();
+  const PAGE0 = 24;
+  const [ses, page0] = await Promise.all([db.sessionExercises.where('exerciseId').equals(exerciseId).toArray(), newest(0, PAGE0)]);
   if (!ses.length) return null;
   const bySession = new Map<ID, WorkoutSessionExercise[]>();
   for (const x of ses) bySession.set(x.sessionId, [...(bySession.get(x.sessionId) ?? []), x]);
@@ -37,51 +41,57 @@ export async function previousPerformance(db: WeightDB, exerciseId: ID, before: 
   const found: { se: WorkoutSessionExercise; s: WorkoutSession; working: WorkoutSet[]; warm: WorkoutSet[]; failed: WorkoutSet[] }[] = [];
   // A-06: completed sets count whatever happened to the exercise afterwards (skipped remainder, replaced)
   const candidatesOf = (list: WorkoutSession[]) => list
-    .filter((s) => s.id !== before.id && s.status === 'completed' && sortKey(s) < limit)
+    .filter((s) => bySession.has(s.id) && s.id !== before.id && s.status === 'completed' && sortKey(s) < limit)
     .flatMap((s) => (bySession.get(s.id) ?? []).map((se) => ({ se, s })))
     .sort((a, b) => sortKey(b.s).localeCompare(sortKey(a.s)) || b.se.orderIndex - a.se.orderIndex);
-  // (plain loops, no inner async function: this also runs inside a caller's transaction – startWorkout)
-  let pending: { se: WorkoutSessionExercise; s: WorkoutSession }[] = [];
-  if (bySession.size <= 40) pending = candidatesOf((await db.sessions.bulkGet([...bySession.keys()])).filter((s): s is WorkoutSession => !!s));
-  else {
-    // NFR-PERF-04 (< 20 ms with 10 years): walk the workouts newest first by date and stop at the second hit,
-    // instead of loading every workout this exercise was ever in. Whole days at a time (several workouts can share
-    // a date). After ~200 workouts without enough hits, the rest are loaded directly.
-    const seen = new Set<ID>();
-    let offset = 0, page = 24, end = false;
-    while (!end && found.length < 2 && seen.size < 200) {
-      const batch = await db.sessions.where('localDate').belowOrEqual(before.localDate).reverse().offset(offset).limit(page).toArray();
-      if (!batch.length) { end = true; break; }
+  // One loop, no inner async functions (this also runs inside a caller's transaction – startWorkout – where only
+  // Dexie promises may be awaited). Candidates come newest first from: all workouts of the exercise (few), or a walk
+  // over the newest workouts by date (many; whole days at a time), then – after ~200 workouts – the rest directly.
+  let queue: { se: WorkoutSessionExercise; s: WorkoutSession }[] = [];
+  let source: 'bulk' | 'walk' | 'rest' | 'done' = bySession.size <= 40 ? 'bulk' : 'walk';
+  const seen = new Set<ID>();
+  let offset = 0, page = PAGE0;
+  let batch: WorkoutSession[] | null = page0;
+  while (found.length < 2) {
+    if (queue.length) {
+      // newest first: the sets of up to 3 candidates per round trip
+      const group = queue.splice(0, 3);
+      const setLists = await Promise.all(group.map((c) => db.sets.where('sessionExerciseId').equals(c.se.id).sortBy('orderIndex')));
+      for (const [k, c] of group.entries()) {
+        if (found.length === 2) break;
+        const sets = setLists[k].filter((x) => x.completed === 1);
+        const working = sets.filter((x) => x.setType !== 'warmup' && !isFailedAttempt(x));
+        const failed = sets.filter((x) => x.setType !== 'warmup' && isFailedAttempt(x));
+        // R-01: a workout where every set failed is still "last time"
+        if (working.length || failed.length) found.push({ ...c, working, warm: sets.filter((x) => x.setType === 'warmup'), failed });
+      }
+      continue;
+    }
+    if (source === 'done') break;
+    if (source === 'bulk') {
+      queue = candidatesOf((await db.sessions.bulkGet([...bySession.keys()])).filter((s): s is WorkoutSession => !!s));
+      source = 'done';
+    } else if (source === 'walk') {
+      if (seen.size >= 200) { source = 'rest'; continue; }
+      batch ??= await newest(offset, page);
+      if (!batch.length) { source = 'done'; continue; }
       let use = batch;
       if (batch.length === page) {
         const lastDate = batch[batch.length - 1].localDate;
         const cut = batch.filter((s) => s.localDate !== lastDate);
-        if (!cut.length) { page *= 2; continue; } // one date fills the page: read a bigger page
+        if (!cut.length) { page *= 2; batch = null; continue; } // one date fills the page: read a bigger page
         use = cut;
       }
+      batch = null;
       offset += use.length;
       for (const s of use) seen.add(s.id);
-      for (const c of candidatesOf(use.filter((s) => bySession.has(s.id)))) {
-        const sets = (await db.sets.where('sessionExerciseId').equals(c.se.id).sortBy('orderIndex')).filter((x) => x.completed === 1);
-        const working = sets.filter((x) => x.setType !== 'warmup' && !isFailedAttempt(x));
-        const failed = sets.filter((x) => x.setType !== 'warmup' && isFailedAttempt(x));
-        if (working.length || failed.length) found.push({ ...c, working, warm: sets.filter((x) => x.setType === 'warmup'), failed });
-        if (found.length === 2) break;
-      }
+      queue = candidatesOf(use);
       page = Math.min(page * 2, 192);
-    }
-    if (!end && found.length < 2) {
+    } else {
       const rest = [...bySession.keys()].filter((id) => !seen.has(id));
-      if (rest.length) pending = candidatesOf((await db.sessions.bulkGet(rest)).filter((s): s is WorkoutSession => !!s));
+      queue = rest.length ? candidatesOf((await db.sessions.bulkGet(rest)).filter((s): s is WorkoutSession => !!s)) : [];
+      source = 'done';
     }
-  }
-  for (const c of pending) {
-    if (found.length === 2) break;
-    const sets = (await db.sets.where('sessionExerciseId').equals(c.se.id).sortBy('orderIndex')).filter((x) => x.completed === 1);
-    const working = sets.filter((x) => x.setType !== 'warmup' && !isFailedAttempt(x));
-    const failed = sets.filter((x) => x.setType !== 'warmup' && isFailedAttempt(x));
-    // R-01: a workout where every set failed is still "last time"
-    if (working.length || failed.length) found.push({ ...c, working, warm: sets.filter((x) => x.setType === 'warmup'), failed });
   }
   if (!found.length) return null;
   const [p, older] = found;

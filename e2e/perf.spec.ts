@@ -120,13 +120,17 @@ test('large synthetic history (10 years, 100k sets): start-up, workout, history,
     const cold: number[] = [];
     for (const id of ids) { const s = now(); await w.__weightPerfApi.previousPerformance(w.__weightDb, id, before); cold.push(now() - s); }
     for (let round = 0; round < 3; round++) for (const id of ids) { const s = now(); await w.__weightPerfApi.previousPerformance(w.__weightDb, id, before); each.push(now() - s); }
+    // environment context: one small IndexedDB read, 20 times one after another (no threshold – explains CI vs local)
+    const rt: number[] = [];
+    for (let i = 0; i < 20; i++) { const s = now(); await (w.__weightDb as unknown as { kv: { get: (k: string) => Promise<unknown> } }).kv.get('recordsVersion'); rt.push(now() - s); }
     const h0 = now(); await w.__weightPerfApi.historyFor(w.__weightDb, ids, before);
-    return { cold: cold.map((x) => Math.round(x * 10) / 10), each: each.map((x) => Math.round(x * 10) / 10), historyForMs: Math.round(now() - h0), exercises: ids.length };
+    return { roundTrip: rt.sort((x, y) => x - y)[10], cold: cold.map((x) => Math.round(x * 10) / 10), each: each.map((x) => Math.round(x * 10) / 10), historyForMs: Math.round(now() - h0), exercises: ids.length };
   });
   r.previousPerformance_firstPassMs = lookup.cold.join(', '); // first pass (cold cache), not gated – see the report
   r.previousPerformance_eachMs = lookup.each.join(', ');
   r.previousPerformance_medianMs = median(lookup.each);
   r.previousPerformance_maxMs = Math.max(...lookup.each);
+  r.idbRoundTripMedianMs = Math.round(lookup.roundTrip * 10) / 10; // one small read – environment context
   r.historyAllExercisesMs = lookup.historyForMs; // recents + bests for every exercise of the workout (no threshold documented)
 
   // ── workout start + IMMEDIATE first ✓, repeated (each start is discarded again) – the first tap is the critical case ──
