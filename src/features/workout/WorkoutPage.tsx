@@ -70,23 +70,21 @@ export function WorkoutPage() {
 
   // E-06: two loads. LIVE – this workout only (session, its exercises and sets): cheap, re-runs on every tap.
   const live0 = useLiveQuery(async () => {
-    // R-06: independent reads are issued together (3 rounds instead of 8), so a ✓ shows sooner when the database is busy
-    const s = await db.sessions.get(id);
+    // R-06: two rounds of reads issued together in one read transaction (instead of eight one after another), so a ✓
+    // shows sooner when the database is busy or slow
+    const [s, ses0] = await Promise.all([db.sessions.get(id), db.sessionExercises.where('sessionId').equals(id).toArray()]);
     if (!s) return { s: undefined } as const;
-    const [ses0, tpl, program, warmKv, dismissedKv] = await Promise.all([
-      db.sessionExercises.where('sessionId').equals(id).toArray(),
+    const ses = ses0.sort((a, b) => a.orderIndex - b.orderIndex);
+    const exIds = [...new Set(ses.map((x) => x.exerciseId))];
+    const [tpl, program, warmKv, dismissedKv, exList, sets] = await Promise.all([
       s.templateId ? db.templates.get(s.templateId) : Promise.resolve(undefined),
       s.programId ? db.programs.get(s.programId) : Promise.resolve(undefined),
       db.kv.get(`warmup:${s.localDate}`), db.kv.get('deloadDismissed'),
-    ]);
-    const ses = ses0.sort((a, b) => a.orderIndex - b.orderIndex);
-    const exIds = [...new Set(ses.map((x) => x.exerciseId))];
-    const [exList, sets, warmEx] = await Promise.all([
       db.exercises.bulkGet(exIds),
       // one keyed read per exercise, all at once (an anyOf cursor needs a round trip per step – slow when busy)
       Promise.all(ses.map((x) => db.sets.where('sessionExerciseId').equals(x.id).toArray())).then((l) => l.flat()),
-      tpl ? db.exercises.bulkGet(tpl.warmup.map((w) => w.exerciseId ?? '__none')) : Promise.resolve([]),
     ]);
+    const warmEx = tpl?.warmup.length ? await db.exercises.bulkGet(tpl.warmup.map((w) => w.exerciseId ?? '__none')) : [];
     const exs = new Map(exList.filter((e): e is Exercise => !!e).map((e) => [e.id, e]));
     const warmChecked = (warmKv?.value as string[] | undefined) ?? [];
     const dismissed = (dismissedKv?.value as Record<string, string> | undefined) ?? {};
