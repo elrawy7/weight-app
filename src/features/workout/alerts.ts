@@ -2,8 +2,9 @@
 let ctx: AudioContext | null = null;
 
 /**
- * R-06: creating the audio context takes tens of milliseconds, so it is prepared while the workout screen is idle
- * (allowed without a tap – it starts suspended); the tap itself then only resumes it (iOS needs that in a gesture).
+ * R-06: creating the audio context takes tens of milliseconds, so it is created with the Start tap (a gesture, as
+ * iOS requires) instead of with the first ✓; later taps only resume it. A workout resumed after a reload creates it
+ * on its first ✓ (unlockAudio).
  */
 export function prepareAudio(): void {
   try {

@@ -29,7 +29,7 @@ import { RestTimerPanel, useHeightVar, useNow, mmss, type NextUp } from './RestT
 import { ExerciseHistorySheet } from './ExerciseHistory';
 import { SetLine, type Ghost } from './SetLine';
 import { prevList, setLabel } from './format';
-import { prepareAudio, unlockAudio } from './alerts';
+import { unlockAudio } from './alerts';
 import { FinishSheet } from './FinishSheet';
 
 interface Row { se: WorkoutSessionExercise; ex: Exercise | undefined; sets: WorkoutSet[]; video?: ExerciseVideo; muscles: string[]; legacy?: LegacyPerformance; best: W.Best | null; recent: RecentPerf[]; alt?: string; deloadDismissed: boolean; bodyweightKg: number | null; historyReady: boolean }
@@ -155,13 +155,6 @@ export function WorkoutPage() {
   const latest = useRef<{ onToggle: (r: Row, set: WorkoutSet, ghost: Ghost) => Promise<void>; onDelete: (set: WorkoutSet) => Promise<void> }>({ onToggle: async () => undefined, onDelete: async () => undefined });
   const stableToggle = useCallback((r: Row, set: WorkoutSet, ghost: Ghost) => latest.current.onToggle(r, set, ghost), []);
   const stableDelete = useCallback((set: WorkoutSet) => latest.current.onDelete(set), []);
-  // R-06: get the rest-timer sound ready while idle, so the first ✓ does not pay for it
-  useEffect(() => {
-    if (!live) return;
-    const ric = (window as unknown as { requestIdleCallback?: (f: () => void, o?: { timeout: number }) => number }).requestIdleCallback;
-    const id = ric ? ric(prepareAudio, { timeout: 2000 }) : window.setTimeout(prepareAudio, 500);
-    return () => { const cic = (window as unknown as { cancelIdleCallback?: (n: number) => void }).cancelIdleCallback; if (ric && cic) cic(id); else window.clearTimeout(id); };
-  }, [live]);
   const wakeTip = useLiveQuery(async () => (await db.kv.get('wakeTipShown'))?.value === true, [db]);
 
   const targetRpe = useMemo(() => (data?.program && s?.programWeek ? data.program.weeks.find((w) => w.week === s.programWeek)?.rpe : undefined), [data, s]);

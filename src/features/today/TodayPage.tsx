@@ -19,6 +19,7 @@ import { activeSession, estimateMinutes, quickToFull, startWorkout } from '../wo
 import { StartSheet } from '../workout/StartSheet';
 import { ShiftSheet } from '../workout/ShiftSheet';
 import { restNote } from './notes';
+import { prepareAudio } from '../workout/alerts';
 
 /** The real local date (profile time zone) and the day being viewed (`?date=` lets you browse other days). */
 export function useDay(): { day: string; realToday: string; isToday: boolean } {
@@ -177,7 +178,7 @@ export function TodayPage() {
                 <Button size="lg" mt="xs" fullWidth leftSection={<IconPlayerPlay />} onClick={() => nav(`/workout/${activeHere.id}`)} data-testid="continue-workout">{t('wo.continue')}</Button>
               ) : canLog ? (
                 <>
-                  <Button size="lg" mt="xs" fullWidth leftSection={<IconPlayerPlay />} onClick={() => void start(plan.templateId)} data-testid="start-workout">{isToday ? t('today.start') : t('wo.logThisDay')}</Button>
+                  <Button size="lg" mt="xs" fullWidth leftSection={<IconPlayerPlay />} onClick={() => { prepareAudio(); void start(plan.templateId); }} data-testid="start-workout">{isToday ? t('today.start') : t('wo.logThisDay')}</Button>
                   <Group grow gap="xs">
                     <Button variant="default" leftSection={<IconCheck size={18} />} onClick={() => setQlOpen('new')} data-testid="mark-done">{t('wo.markNoSets')}</Button>
                     <Button variant="subtle" onClick={() => setStartOpen(true)} data-testid="start-other">{t('wo.otherWorkout')}</Button>
