@@ -1,7 +1,8 @@
 import { test, expect, type Page } from '@playwright/test';
 import { assertHitAreas, assertNamed, doImport, fresh, importFile } from './helpers';
+import { evidenceDir } from './evidence';
 
-const shot = (name: string) => `test-results/screens/${test.info().project.name}/${name}.png`;
+const shot = (name: string) => `${evidenceDir(`screens/${test.info().project.name}`)}/${name}.png`;
 const bench = (page: Page) => page.locator('[data-testid=wo-exercise][data-exercise=barbell_bench_press]');
 const row = (page: Page, i: number) => bench(page).getByTestId('set-row').nth(i);
 

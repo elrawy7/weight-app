@@ -42,24 +42,40 @@ jobs:
         run: npm run build
       - name: Install Playwright browsers (Chromium + WebKit/Safari engine)
         run: npx playwright install --with-deps chromium webkit
-      - name: End-to-end tests (iPhone viewport, desktop, WebKit)
+      # R-07: every suite keeps its own report under evidence/<run>/ – no run overwrites another's
+      - name: End-to-end tests – functional (iPhone viewport, desktop, WebKit)
         run: npx playwright test
         env:
           CI: '1'
-      - name: Performance with a large synthetic history (1,000 workouts · 50,000 sets · 5 years)
+          SUITE: functional
+          EVIDENCE_RUN: ci-functional
+      - name: Accessibility (axe, light + dark)
+        run: npx playwright test e2e/a11y.spec.ts
+        env:
+          CI: '1'
+          SUITE: a11y
+          EVIDENCE_RUN: ci-a11y
+      - name: Layout measurement (iPhone viewport, light + dark)
+        run: npx playwright test e2e/measure.spec.ts --project=chromium-iphone
+        env:
+          CI: '1'
+          SUITE: measure
+          EVIDENCE_RUN: ci-measure
+          MEASURE_LABEL: ci
+      # R-06: documented requirements as gates (no idle time before the first ✓); see e2e/perf.spec.ts
+      - name: Performance – 10 years · 100,000 sets (synthetic)
         run: npx playwright test e2e/perf.spec.ts --project=chromium-iphone
         env:
           CI: '1'
+          SUITE: perf
           PERF: '1'
-          PERF_IDLE: '3000'
+          EVIDENCE_RUN: ci-perf
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
-          name: playwright-report
+          name: evidence
           path: |
-            playwright-report
-            test-results/screens
-            test-results/perf/browser.json
+            evidence
             audit
           retention-days: 14
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5

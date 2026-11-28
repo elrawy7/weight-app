@@ -1,11 +1,12 @@
 /**
  * Phase 3.1 E – automated accessibility checks (axe-core, WCAG 2.1 A/AA rules) on the main screens, dark and light,
  * iPhone viewport, synthetic fixture. Automated checks find only part of the problems – VoiceOver on a real iPhone is
- * in the manual checklist. Writes test-results/a11y/<scheme>.json.
+ * in the manual checklist. Writes evidence/<run>/a11y/<scheme>.json (R-07).
  */
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import AxeBuilder from '@axe-core/playwright';
 import { test, expect, type Page } from '@playwright/test';
+import { evidenceDir } from './evidence';
 import { doImport, fresh, importFile } from './helpers';
 
 type Found = { screen: string; id: string; impact: string | null | undefined; nodes: number; help: string; targets: string[]; detail?: unknown[] };
@@ -45,8 +46,7 @@ test.describe('accessibility (axe)', () => {
         await page.getByTestId(id).first().waitFor({ timeout: 10_000 }).catch(() => undefined);
         await scan(page, screen, out);
       }
-      mkdirSync('test-results/a11y', { recursive: true });
-      writeFileSync(`test-results/a11y/${scheme}.json`, JSON.stringify(out, null, 2));
+      writeFileSync(`${evidenceDir('a11y')}/${scheme}.json`, JSON.stringify(out, null, 2));
       const serious = out.filter((v) => v.impact === 'serious' || v.impact === 'critical');
       expect(serious, JSON.stringify(serious, null, 1)).toEqual([]);
     });

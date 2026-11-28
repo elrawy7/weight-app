@@ -1,8 +1,9 @@
 import { test, expect } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { assertHitAreas, assertNamed, doImport, firstSet, fresh, importFile, importStats } from './helpers';
+import { evidenceDir } from './evidence';
 
-const shot = (name: string) => `test-results/screens/${test.info().project.name}/${name}.png`;
+const shot = (name: string) => `${evidenceDir(`screens/${test.info().project.name}`)}/${name}.png`;
 
 test.describe('Shell, offline, install', () => {
   test('FND-05 AC1: 5-tab bottom navigation on a phone; no console/CSP errors', async ({ page }) => {

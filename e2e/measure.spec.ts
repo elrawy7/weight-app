@@ -1,14 +1,15 @@
 /**
  * D-01 / D-07 evidence: measured layout of the workout and Today screens on the iPhone viewport (393×852 CSS px),
- * light and dark, with the synthetic fixture. Writes test-results/measure/<label>.json and screenshots.
+ * light and dark, with the synthetic fixture. Writes evidence/<run>/measure/<label>.json and screenshots (R-07: never overwritten by a later run).
  * Run: E2E_FIXTURE=1 MEASURE_LABEL=before npx playwright test e2e/measure.spec.ts --project=chromium-iphone
  */
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { test, expect, type Page } from '@playwright/test';
 import { doImport, fresh, importFile } from './helpers';
+import { evidenceDir } from './evidence';
 
 const label = process.env.MEASURE_LABEL ?? 'current';
-const dir = `test-results/measure/${label}`;
+const dir = evidenceDir(`measure/${label}`);
 
 async function setup(page: Page) {
   await page.clock.install({ time: new Date('2026-11-29T10:00:00+03:00') });
