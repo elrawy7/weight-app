@@ -232,7 +232,23 @@ export function WorkoutPage() {
     const target = g ? setLabel(g, settings.weightUnit, false) : current.se.snapshot?.targetReps ? t('wo.reps', { r: current.se.snapshot.targetReps }) : undefined;
     return { name: current.ex?.name ?? '', set: i + 1, target };
   })();
-  const goTo = (seId: string) => document.querySelector(`[data-se="${seId}"]`)?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+  // D-02: jump to a card. Safari (WebKit) can stop a smooth scroll when the page re-renders meanwhile (e.g. history
+  // arriving and making cards taller), leaving the card where it was – so, unless the user scrolled themselves, the
+  // position is set once more after the animation (a no-op when it arrived).
+  const goTo = (seId: string) => {
+    const el = document.querySelector<HTMLElement>(`[data-se="${seId}"]`);
+    if (!el) return;
+    el.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    let userScrolled = false;
+    const mark = () => { userScrolled = true; };
+    window.addEventListener('touchstart', mark, { once: true, passive: true });
+    window.addEventListener('wheel', mark, { once: true, passive: true });
+    window.setTimeout(() => {
+      window.removeEventListener('touchstart', mark);
+      window.removeEventListener('wheel', mark);
+      if (!userScrolled && el.isConnected) el.scrollIntoView({ block: 'start' });
+    }, 700);
+  };
   const toggleDensity = () => void saveSettings(db, { workoutDensity: compact ? 'expanded' : 'compact' });
 
   const header = (
