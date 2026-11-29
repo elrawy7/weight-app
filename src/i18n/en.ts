@@ -119,6 +119,9 @@ export const en = {
   'rec.title': 'Your data needs attention', 'rec.body': 'The app could not open its database after an update. Your data has not been deleted.',
   'rec.error': 'Error: {msg}', 'rec.export': 'Export raw data (JSON)', 'rec.restore': 'Restore last snapshot', 'rec.restoreBody': 'Puts the database back exactly as it was before the update ({date}).',
   'rec.noSnapshot': 'No snapshot is available.', 'rec.restored': 'Snapshot restored ({n} records). Reload the app.', 'rec.reload': 'Reload', 'rec.exported': 'Raw data exported',
+  'rec.newerTitle': 'Saved by a newer version of Weight', 'rec.newerBody': 'The data on this device was saved by a newer version of the app, so this older version will not open it. Nothing has been changed. Close every Weight tab or window and open Weight again; if an update banner appears, tap Update.',
+  'rec.structureTitle': 'Weight cannot read this database', 'rec.structureBody': 'The database on this device does not match what this version of Weight expects, so it was not opened. Nothing has been changed. Export the raw data and keep the file. Do not delete the app or its data.',
+  'rec.changedTitle': 'Weight was updated in another tab', 'rec.changedBody': 'This tab stopped using your data so nothing is overwritten. Your data is safe. Reload to continue.',
 
   'dev.title': 'Component gallery', 'dev.c.NumberStepper': 'NumberStepper', 'dev.c.SetRow': 'SetRow', 'dev.c.ExerciseCard': 'ExerciseCard', 'dev.c.RestTimerBar': 'RestTimerBar', 'dev.c.StatCard': 'StatCard', 'dev.c.EmptyState': 'EmptyState', 'dev.c.ConfirmSheet': 'ConfirmSheet', 'dev.body': 'Design-system components in the current theme (used for visual snapshots).',
   'demo.exercise': 'Flat Barbell Bench Press', 'demo.meta': '3 sets · 6–8 reps · rest 120 s', 'demo.statLabel': 'Volume', 'demo.statValue': '4,820 kg', 'demo.statHint': '+6% vs last',

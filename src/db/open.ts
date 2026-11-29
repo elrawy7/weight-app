@@ -13,6 +13,104 @@ export type OpenResult =
   | { ok: true; db: WeightDB; upgradedFrom: number | null; snapshotId: string | null }
   | { ok: false; error: Error; onDiskVersion: number; snapshotId: string | null };
 
+/**
+ * P31-02: the database on this device was written by a build this app does not support. Nothing was opened for
+ * writing and nothing was changed.
+ *  - 'newer'     its IndexedDB version is higher than this build's (a newer app version wrote it);
+ *  - 'structure' same version, but its stores or indexes differ from this build's schema;
+ *  - 'changed'   another tab changed the database's version while this app was running.
+ */
+export class IncompatibleDatabaseError extends Error {
+  constructor(readonly kind: 'newer' | 'structure' | 'changed', readonly foundNativeVersion: number, readonly expectedNativeVersion: number, readonly differences: string[] = []) {
+    super(kind === 'newer'
+      ? `The data on this device was saved by a newer version of Weight (database version ${foundNativeVersion / 10}, this app supports ${expectedNativeVersion / 10}). It has not been changed.`
+      : kind === 'structure'
+        ? `The database on this device has a structure this version of Weight does not recognise (${differences.slice(0, 3).join('; ')}). It has not been changed.`
+        : 'Weight was updated in another tab while this one was open. This tab stopped using the data so nothing is overwritten.');
+  }
+}
+
+export interface StoreShape { keyPath: string | string[] | null; autoIncrement: boolean; indexes: Record<string, { keyPath: string | string[]; unique: boolean; multiEntry: boolean }> }
+
+/** P31-02: the IndexedDB structure Dexie creates for a store spec map (same rules as Dexie's own parser). */
+export function expectedShape(stores: Record<string, string | null>): Record<string, StoreShape> {
+  const kp = (x: string): string | string[] => (x.startsWith('[') ? x.slice(1, -1).split('+').map((p) => p.trim()) : x);
+  const out: Record<string, StoreShape> = {};
+  for (const [name, spec] of Object.entries(stores)) {
+    if (spec === null) continue;
+    const parts = spec.split(',').map((p) => p.trim());
+    const primary = parts[0] ?? '';
+    const pk = primary.replace(/^(\+\+|&|\*)+/, '');
+    const indexes: StoreShape['indexes'] = {};
+    for (const p of parts.slice(1)) {
+      if (!p) continue;
+      const nm = p.replace(/^(&|\*)+/, '');
+      indexes[nm] = { keyPath: kp(nm), unique: p.startsWith('&'), multiEntry: p.startsWith('*') };
+    }
+    out[name] = { keyPath: pk ? kp(pk) : null, autoIncrement: primary.startsWith('++'), indexes };
+  }
+  return out;
+}
+
+/** Stores of a schema version list merged up to `version` (later versions change or remove (null) stores). */
+function storesAt(versions: SchemaVersion[], version: number): Record<string, string | null> {
+  const merged: Record<string, string | null> = {};
+  for (const v of versions) if (v.version <= version) for (const [k, spec] of Object.entries(v.stores)) { if (spec === null) delete merged[k]; else merged[k] = spec; }
+  return merged;
+}
+
+const idbFactory = (): IDBFactory => (Dexie.dependencies.indexedDB ?? indexedDB) as IDBFactory;
+
+/** Reads the structure of an open native connection (read-only). */
+function shapeOf(idb: IDBDatabase): Record<string, StoreShape> {
+  const names = [...idb.objectStoreNames];
+  const out: Record<string, StoreShape> = {};
+  if (!names.length) return out;
+  const tx = idb.transaction(names, 'readonly');
+  for (const n of names) {
+    const os = tx.objectStore(n);
+    const indexes: StoreShape['indexes'] = {};
+    for (const i of [...os.indexNames]) { const ix = os.index(i); indexes[i] = { keyPath: ix.keyPath as string | string[], unique: ix.unique, multiEntry: ix.multiEntry }; }
+    out[n] = { keyPath: os.keyPath as string | string[] | null, autoIncrement: os.autoIncrement, indexes };
+  }
+  return out;
+}
+
+/** Differences between a found and an expected structure ([] = identical). */
+export function shapeDifferences(found: Record<string, StoreShape>, expected: Record<string, StoreShape>): string[] {
+  const d: string[] = [];
+  const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+  for (const s of Object.keys(found)) if (!(s in expected)) d.push(`unknown store ${s}`);
+  for (const [s, e] of Object.entries(expected)) {
+    const f = found[s];
+    if (!f) { d.push(`missing store ${s}`); continue; }
+    if (!same(f.keyPath, e.keyPath) || f.autoIncrement !== e.autoIncrement) d.push(`store ${s} has a different key`);
+    for (const i of Object.keys(f.indexes)) if (!(i in e.indexes)) d.push(`unknown index ${s}.${i}`);
+    for (const [i, x] of Object.entries(e.indexes)) {
+      const y = f.indexes[i];
+      if (!y) d.push(`missing index ${s}.${i}`);
+      else if (!same(y.keyPath, x.keyPath) || y.unique !== x.unique || y.multiEntry !== x.multiEntry) d.push(`index ${s}.${i} differs`);
+    }
+  }
+  return d;
+}
+
+/**
+ * P31-02: opens a native connection WITHOUT a version (never upgrades). Returns null if the database does not exist (the
+ * creation that indexedDB.open would start is aborted, so nothing is created). While this connection stays open no other
+ * tab can change the database's version, so what it shows stays true until it is closed.
+ */
+function openGuard(name: string): Promise<IDBDatabase | null> {
+  return new Promise((resolve, reject) => {
+    let creating = false;
+    const req = idbFactory().open(name);
+    req.onupgradeneeded = () => { creating = true; req.transaction?.abort(); };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = (e) => { if (creating) { e.preventDefault(); resolve(null); } else reject(req.error); };
+    req.onblocked = () => undefined;
+  });
+}
+
 /** Version currently stored on disk (0 = no database). Dexie reports version ×10 for native versions; it normalises it. */
 export async function onDiskVersion(name = DB_NAME): Promise<number> {
   if (!(await Dexie.exists(name))) return 0;
@@ -108,19 +206,63 @@ export async function restoreLatestSnapshot(name = DB_NAME, snapName = SNAPSHOT_
   return n;
 }
 
-export async function openDatabase(name = DB_NAME, versions: SchemaVersion[] = SCHEMA_VERSIONS, snapName = SNAPSHOT_DB_NAME): Promise<OpenResult> {
+export interface OpenOptions {
+  /** P31-02: another tab changed the database's version while this one was open; this tab has closed its connection. */
+  onVersionChange?: (error: IncompatibleDatabaseError) => void;
+}
+
+/**
+ * P31-02: refuses, before anything can write, a database this build does not support (higher version, or same version
+ * with a different structure) – Dexie would otherwise open a higher version unversioned and "patch" missing stores.
+ * A native guard connection is held from the check until Dexie has opened, so no other tab can change the version in
+ * between; afterwards a version change by another tab closes this connection for good (no automatic reopen).
+ */
+export async function openDatabase(name = DB_NAME, versions: SchemaVersion[] = SCHEMA_VERSIONS, snapName = SNAPSHOT_DB_NAME, o: OpenOptions = {}): Promise<OpenResult> {
   const target = versions[versions.length - 1].version;
-  const disk = await onDiskVersion(name);
+  const nativeTarget = Math.round(target * 10);
+  const refuse = (error: Error, found: number): OpenResult => ({ ok: false, error, onDiskVersion: found / 10, snapshotId: null });
+  let guard = await openGuard(name);
+  const foundNative = guard?.version ?? 0;
+  // Another tab asking to change the version while we start: give way at once (holding the guard would deadlock its
+  // upgrade and our open), and abandon this start-up – a reload then sees the new version and refuses it cleanly.
+  let raced = false;
+  let db: WeightDB | null = null;
+  if (guard) guard.onversionchange = () => { raced = true; guard?.close(); db?.close({ disableAutoOpen: true }); };
+  if (guard) {
+    if (foundNative > nativeTarget) { guard.close(); return refuse(new IncompatibleDatabaseError('newer', foundNative, nativeTarget), foundNative); }
+    const known = versions.find((v) => Math.round(v.version * 10) === foundNative);
+    const diffs = known ? shapeDifferences(shapeOf(guard), expectedShape(storesAt(versions, known.version))) : [`unknown database version ${foundNative / 10}`];
+    if (diffs.length) { guard.close(); return refuse(new IncompatibleDatabaseError('structure', foundNative, nativeTarget, diffs), foundNative); }
+    if (foundNative < nativeTarget) { guard.close(); guard = null; } // a supported upgrade needs the version change
+  }
+  const disk = foundNative / 10;
   let snapshotId: string | null = null;
   if (disk > 0 && disk < target) {
     snapshotId = await takeSnapshot(`schema upgrade v${disk} → v${target}`, target, name, snapName);
   }
-  const db = new WeightDB(name, versions);
+  db = new WeightDB(name, versions);
+  const changed = () => refuse(new IncompatibleDatabaseError('changed', foundNative, nativeTarget), foundNative);
+  if (raced) return changed();
   try {
     await db.open();
+    if (raced) { db.close({ disableAutoOpen: true }); return changed(); }
+    const idb = db.backendDB();
+    const after = shapeDifferences(shapeOf(idb), expectedShape(storesAt(versions, target)));
+    if (idb.version !== nativeTarget || after.length) {
+      db.close({ disableAutoOpen: true });
+      return refuse(new IncompatibleDatabaseError(idb.version > nativeTarget ? 'newer' : 'structure', idb.version, nativeTarget, after), idb.version);
+    }
+    db.on('versionchange', () => {
+      db.close({ disableAutoOpen: true });
+      o.onVersionChange?.(new IncompatibleDatabaseError('changed', nativeTarget, nativeTarget));
+      return false;
+    });
     return { ok: true, db, upgradedFrom: disk > 0 && disk < target ? disk : null, snapshotId };
   } catch (e) {
-    db.close();
+    db.close({ disableAutoOpen: true });
+    if (raced) return changed();
     return { ok: false, error: e instanceof Error ? e : new Error(String(e)), onDiskVersion: disk, snapshotId };
+  } finally {
+    guard?.close();
   }
 }

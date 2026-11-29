@@ -20,7 +20,8 @@ const root = createRoot(document.getElementById('root')!);
 
 async function boot() {
   initServiceWorker();
-  const r = await openDatabase();
+  // P31-02: if another tab changes the database version while this one runs, this tab stops and explains
+  const r = await openDatabase(undefined, undefined, undefined, { onVersionChange: (err) => root.render(<MantineProvider theme={theme} defaultColorScheme="dark"><RecoveryScreen error={err} /></MantineProvider>) });
   if (!r.ok) {
     root.render(<MantineProvider theme={theme} defaultColorScheme="dark"><RecoveryScreen error={r.error} /></MantineProvider>);
     return;
