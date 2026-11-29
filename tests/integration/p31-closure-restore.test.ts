@@ -164,7 +164,7 @@ describe('P31-01 – other tabs are told about a restore', () => {
     await B.restoreBackup(db, await B.inspectBackup(db, blob));
     await new Promise((r) => setTimeout(r, 50));
     ch.close();
-    expect(got).toEqual([{ type: 'restored' }]);
+    expect(got).toEqual([{ type: 'restored', from: B.TAB_ID }]);
     other.close(); db.close();
   });
 });

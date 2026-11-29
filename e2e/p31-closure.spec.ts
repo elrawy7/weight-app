@@ -58,3 +58,14 @@ test('P31-02: a database patched one native version higher (11) with an unknown 
   await page.goto(STATIC);
   expect(await rawState(page)).toBe(before);
 });
+
+test('P31-01: when another tab restores a backup, open app tabs reload (the restoring tab itself does not: app.spec BAK-01/02)', async ({ context }) => {
+  const a = await context.newPage(), b = await context.newPage(), sender = await context.newPage();
+  for (const p of [a, b]) { await p.goto('./?e2e'); await expect(p.getByTestId('today-date')).toBeVisible(); await p.evaluate(() => { (window as unknown as { __mark: number }).__mark = 1; }); }
+  await sender.goto(STATIC);
+  const reloads = [a.waitForEvent('load'), b.waitForEvent('load')];
+  // the message restoreBackup broadcasts from the restoring tab
+  await sender.evaluate(() => { const ch = new BroadcastChannel('weight-data'); ch.postMessage({ type: 'restored', from: 'restoring-tab' }); ch.close(); });
+  await Promise.all(reloads);
+  for (const p of [a, b]) expect(await p.evaluate(() => (window as unknown as { __mark?: number }).__mark)).toBeUndefined();
+});

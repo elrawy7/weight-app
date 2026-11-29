@@ -355,10 +355,12 @@ export async function restoreBackup(db: WeightDB, pv: RestorePreview): Promise<{
 
 /** P31-01: tells other open tabs of this app that all data was replaced by a restore. */
 export const DATA_CHANNEL = 'weight-data';
+/** Identifies this tab, so the tab that restored does not reload itself. */
+export const TAB_ID = Math.random().toString(36).slice(2);
 export function announceDataReplaced(): void {
   if (typeof BroadcastChannel === 'undefined') return;
   const ch = new BroadcastChannel(DATA_CHANNEL);
-  ch.postMessage({ type: 'restored' });
+  ch.postMessage({ type: 'restored', from: TAB_ID });
   ch.close();
 }
 
