@@ -54,7 +54,7 @@ export function PlanPage() {
         <Card withBorder padding="sm" radius="md" mt="sm" data-testid="plan-undo-card">
           <Group justify="space-between" wrap="nowrap">
             <Text fz="sm">{t('shift.lastChange', { name: d.undo.summary })}</Text>
-            <Button variant="light" onClick={() => void undoShift(db).then(() => notifications.show({ message: t('shift.undone') }))} data-testid="plan-undo">{t('shift.undoPlan')}</Button>
+            <Button variant="light" onClick={() => void undoShift(db, d.undo?.id).then(() => notifications.show({ message: t('shift.undone') }), (err: unknown) => notifications.show({ color: 'red', message: err instanceof Error ? err.message : t('common.error') }))} data-testid="plan-undo">{t('shift.undoPlan')}</Button>
           </Group>
         </Card>
       )}

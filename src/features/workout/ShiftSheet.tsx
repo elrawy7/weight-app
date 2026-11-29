@@ -9,16 +9,15 @@ import { useDb } from '../../app/db';
 import { t } from '../../i18n';
 import { formatDate } from '../../domain/dates';
 import { planForDate } from '../../domain/schedule';
-import type { ShiftPlan } from '../../domain/reschedule';
 import * as R from '../../db/repos';
-import { previewShift, startFromDay, undoShift } from './planShift';
+import { previewShift, startFromDay, undoShift, type ShiftPreview } from './planShift';
 
 const MAX_ROWS = 8;
 
 export function ShiftSheet({ source, today, onClose }: { source: string | null; today: string; onClose: () => void }) {
   const db = useDb();
   const nav = useNavigate();
-  const [plan, setPlan] = useState<ShiftPlan | null>(null);
+  const [plan, setPlan] = useState<ShiftPreview | null>(null);
   const [blocked, setBlocked] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const names = useLiveQuery(async () => {
@@ -42,13 +41,13 @@ export function ShiftSheet({ source, today, onClose }: { source: string | null; 
     if (!source) return;
     setBusy(true);
     try {
-      const s = await startFromDay(db, { today, source, shift, summary: pickedName });
+      const s = await startFromDay(db, { today, source, shift, summary: pickedName, expected: shift ? plan?.basis : undefined });
       onClose();
       nav(`/workout/${s.id}`);
       if (shift) {
         notifications.show({ id: 'plan-shifted', autoClose: 8000, message: (
           <Group justify="space-between" wrap="nowrap"><Text fz="sm" style={{ flex: 1 }}>{t('shift.done')}</Text>
-            <Button size="xs" variant="light" onClick={() => { notifications.hide('plan-shifted'); void undoShift(db).then(() => notifications.show({ message: t('shift.undone') })); }} data-testid="shift-undo">{t('ql.undo')}</Button></Group>) });
+            <Button size="xs" variant="light" onClick={() => { notifications.hide('plan-shifted'); void undoShift(db, s.id).then(() => notifications.show({ message: t('shift.undone') }), (err: unknown) => notifications.show({ color: 'red', message: err instanceof Error ? err.message : t('common.error') })); }} data-testid="shift-undo">{t('ql.undo')}</Button></Group>) });
       }
     } catch (e) {
       notifications.show({ color: 'red', message: e instanceof Error ? e.message : t('common.error') });

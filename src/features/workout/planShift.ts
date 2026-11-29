@@ -4,10 +4,18 @@ import type { ID, ISODate, WorkoutProgram, WorkoutSchedule, WorkoutSession } fro
 import { planShift, slotsBetween, scheduleEnd, ShiftError, type ShiftPlan, type Slot } from '../../domain/reschedule';
 import { addDays, nowIso } from '../../domain/dates';
 import * as R from '../../db/repos';
-import { activeSession, startWorkout, WorkoutError } from './workoutOps';
+import { activeSession, buildTables, startWorkout, startWorkoutInTransaction, WorkoutError } from './workoutOps';
 
 export const PLAN_UNDO_KEY = 'planUndo';
-export interface PlanUndo { scheduleBefore: WorkoutSchedule; programBefore: Pick<WorkoutProgram, 'id' | 'endDate' | 'weeks'>; appliedAt: string; summary: string }
+/**
+ * P31-04: `id` is the id of the workout started with this shift – one undo record per operation; `scheduleAfter` is the
+ * schedule's updatedAt the shift wrote, so an undo is refused once anything else changed the plan. Both are absent in
+ * records written before this change, which keep the old behaviour.
+ */
+export interface PlanUndo { id?: string; scheduleAfter?: string; scheduleBefore: WorkoutSchedule; programBefore: Pick<WorkoutProgram, 'id' | 'endDate' | 'weeks'>; appliedAt: string; summary: string }
+/** P31-04: the plan a preview was computed from; a start confirmed on that preview is refused if the plan changed. */
+export interface PlanBasis { scheduleId: string; scheduleUpdatedAt: string }
+export type ShiftPreview = ShiftPlan & { basis: PlanBasis };
 
 async function context(db: WeightDB) {
   const program = await R.activeProgram(db);
@@ -19,9 +27,9 @@ async function context(db: WeightDB) {
   return { program, schedule, isDone };
 }
 
-export async function previewShift(db: WeightDB, today: ISODate, source: ISODate): Promise<ShiftPlan> {
+export async function previewShift(db: WeightDB, today: ISODate, source: ISODate): Promise<ShiftPreview> {
   const { program, schedule, isDone } = await context(db);
-  return planShift({ schedule, weeks: program.weeks, programEnd: program.endDate, today, source, isDone });
+  return { ...planShift({ schedule, weeks: program.weeks, programEnd: program.endDate, today, source, isDone }), basis: { scheduleId: schedule.id, scheduleUpdatedAt: schedule.updatedAt } };
 }
 
 /** Planned days you can pull into today: missed earlier days (not done, not moved) and the next upcoming ones. */
@@ -35,47 +43,63 @@ export async function shiftSources(db: WeightDB, today: ISODate, upcomingLimit =
   return { missed, upcoming, todayDone: !!todaySlot && isDone(today, todaySlot.templateId) };
 }
 
-export async function applyShift(db: WeightDB, plan: ShiftPlan, summary: string): Promise<void> {
-  const { program, schedule } = await context(db);
-  const undo: PlanUndo = { scheduleBefore: schedule, programBefore: { id: program.id, endDate: program.endDate, weeks: program.weeks }, appliedAt: nowIso(), summary };
-  await db.transaction('rw', [db.schedules, db.programs, db.kv], async () => {
-    await db.schedules.put({ ...plan.schedule, updatedAt: nowIso() });
-    if (plan.newEnd && program.endDate && plan.newEnd > program.endDate) {
-      // The plan grew past its last week: stretch the last week (and the program) so the extra day is shown in it.
-      const weeks = program.weeks.map((w, i) => (i === program.weeks.length - 1 && plan.newEnd! > w.endDate ? { ...w, endDate: plan.newEnd! } : w));
-      await db.programs.update(program.id, { endDate: plan.newEnd, weeks, updatedAt: nowIso() });
-    }
-    await db.kv.put({ key: PLAN_UNDO_KEY, value: undo });
-  });
+/** Writes the shifted plan and its undo record – inside the caller's read-write transaction (P31-04). */
+async function applyShiftInTx(db: WeightDB, program: WorkoutProgram, schedule: WorkoutSchedule, plan: ShiftPlan, summary: string, undoId: string): Promise<void> {
+  const t = nowIso();
+  const undo: PlanUndo = { id: undoId, scheduleAfter: t, scheduleBefore: schedule, programBefore: { id: program.id, endDate: program.endDate, weeks: program.weeks }, appliedAt: t, summary };
+  await db.schedules.put({ ...plan.schedule, updatedAt: t });
+  if (plan.newEnd && program.endDate && plan.newEnd > program.endDate) {
+    // The plan grew past its last week: stretch the last week (and the program) so the extra day is shown in it.
+    const weeks = program.weeks.map((w, i) => (i === program.weeks.length - 1 && plan.newEnd! > w.endDate ? { ...w, endDate: plan.newEnd! } : w));
+    await db.programs.update(program.id, { endDate: plan.newEnd, weeks, updatedAt: t });
+  }
+  await db.kv.put({ key: PLAN_UNDO_KEY, value: undo });
 }
 
-export async function undoShift(db: WeightDB): Promise<boolean> {
-  const u = (await db.kv.get(PLAN_UNDO_KEY))?.value as PlanUndo | undefined;
-  if (!u) return false;
-  await db.transaction('rw', [db.schedules, db.programs, db.kv], async () => {
+/**
+ * Undo the last plan shift. P31-04: `id` (the workout the shift was made for) ties an undo button to its own operation;
+ * the undo is refused if it belongs to an older operation or if the plan changed after that shift.
+ */
+export async function undoShift(db: WeightDB, id?: string): Promise<boolean> {
+  return db.transaction('rw', [db.schedules, db.programs, db.kv], async () => {
+    const u = (await db.kv.get(PLAN_UNDO_KEY))?.value as PlanUndo | undefined;
+    if (!u) return false;
+    const current = await db.schedules.get(u.scheduleBefore.id);
+    if ((id !== undefined && u.id !== undefined && u.id !== id) || (u.scheduleAfter !== undefined && current?.updatedAt !== u.scheduleAfter)) {
+      throw new ShiftError('This undo no longer applies: the plan has changed since.');
+    }
     await db.schedules.put({ ...u.scheduleBefore, updatedAt: nowIso() });
     await db.programs.update(u.programBefore.id, { endDate: u.programBefore.endDate, weeks: u.programBefore.weeks, updatedAt: nowIso() });
     await db.kv.delete(PLAN_UNDO_KEY);
+    return true;
   });
-  return true;
 }
 
 /**
  * Start the workout of planned day `source` today. `shift` = move the plan onward (PROG-07); otherwise it is an extra
- * workout and the plan is not changed. The plan is only changed once nothing else is running; if starting fails it is undone.
+ * workout and the plan is not changed.
+ * P31-04: with `shift`, the running-workout check, the plan shift, its undo record and the new workout are ONE read-write
+ * transaction – a failure, a closed page or a second tab can never leave a shifted plan without its workout, and a
+ * rejected attempt never touches another attempt's undo. `expected` (from previewShift) refuses the start if the plan
+ * changed after the preview the user confirmed.
  */
-export async function startFromDay(db: WeightDB, a: { today: ISODate; source: ISODate; shift: boolean; summary?: string }): Promise<WorkoutSession> {
-  if (await activeSession(db)) throw new WorkoutError('Another workout is still in progress. Continue or finish it first.');
-  const { program, schedule } = await context(db);
-  const slot = slotsBetween(schedule, a.source, a.source, program.weeks)[0];
-  if (!slot) throw new ShiftError('There is no workout planned on that day.');
-  if (!a.shift) return startWorkout(db, { programId: program.id, templateId: slot.templateId, week: slot.week, date: a.today, today: a.today });
-  const plan = await previewShift(db, a.today, a.source);
-  await applyShift(db, plan, a.summary ?? '');
-  try {
-    return await startWorkout(db, { programId: program.id, templateId: plan.picked.templateId, week: plan.picked.week, date: a.today, today: a.today });
-  } catch (e) {
-    await undoShift(db);
-    throw e;
+export async function startFromDay(db: WeightDB, a: { today: ISODate; source: ISODate; shift: boolean; summary?: string; expected?: PlanBasis }): Promise<WorkoutSession> {
+  if (!a.shift) {
+    if (await activeSession(db)) throw new WorkoutError('Another workout is still in progress. Continue or finish it first.');
+    const { program, schedule } = await context(db);
+    const slot = slotsBetween(schedule, a.source, a.source, program.weeks)[0];
+    if (!slot) throw new ShiftError('There is no workout planned on that day.');
+    return startWorkout(db, { programId: program.id, templateId: slot.templateId, week: slot.week, date: a.today, today: a.today });
   }
+  return db.transaction('rw', [...buildTables(db), db.schedules, db.programs, db.kv], async () => {
+    if (await activeSession(db)) throw new WorkoutError('Another workout is still in progress. Continue or finish it first.');
+    const { program, schedule, isDone } = await context(db);
+    if (a.expected && (a.expected.scheduleId !== schedule.id || a.expected.scheduleUpdatedAt !== schedule.updatedAt)) {
+      throw new ShiftError('The plan changed after you looked at it (for example in another tab). Nothing was moved – check the change again.');
+    }
+    const plan = planShift({ schedule, weeks: program.weeks, programEnd: program.endDate, today: a.today, source: a.source, isDone });
+    const s = await startWorkoutInTransaction(db, { programId: program.id, templateId: plan.picked.templateId, week: plan.picked.week, date: a.today, today: a.today });
+    await applyShiftInTx(db, program, schedule, plan, a.summary ?? '', s.id);
+    return s;
+  });
 }
