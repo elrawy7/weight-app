@@ -25,21 +25,32 @@ export async function onDiskVersion(name = DB_NAME): Promise<number> {
   }
 }
 
-/** Raw export of every store of an existing database, schema-agnostic. */
+/**
+ * Raw export of every store of an existing database, schema-agnostic. P31-01: all stores are read in ONE read-only
+ * transaction, so the copy is a consistent point in time even while another tab is writing.
+ */
 export async function exportRaw(name = DB_NAME): Promise<{ version: number; data: Record<string, unknown[]> }> {
   const probe = new Dexie(name);
   await probe.open();
   try {
     const data: Record<string, unknown[]> = {};
-    for (const t of probe.tables) data[t.name] = await t.toArray();
+    if (probe.tables.length) {
+      await probe.transaction('r', probe.tables, async () => {
+        for (const t of probe.tables) data[t.name] = await t.toArray();
+      });
+    }
     return { version: probe.verno, data };
   } finally {
     probe.close();
   }
 }
 
-export async function takeSnapshot(reason: string, toVersion: number, name = DB_NAME, snapName = SNAPSHOT_DB_NAME): Promise<string> {
-  const raw = await exportRaw(name);
+/**
+ * Saves a recovery copy. `pre` (P31-01): data the caller has already read in one consistent transaction – the copy is
+ * then exactly the state the caller checked, not a later re-read.
+ */
+export async function takeSnapshot(reason: string, toVersion: number, name = DB_NAME, snapName = SNAPSHOT_DB_NAME, pre?: { version: number; data: Record<string, unknown[]> }): Promise<string> {
+  const raw = pre ?? (await exportRaw(name));
   const snap = new SnapshotDB(snapName);
   const id = `snap_${Date.now()}`;
   try {
@@ -51,6 +62,12 @@ export async function takeSnapshot(reason: string, toVersion: number, name = DB_
     snap.close();
   }
   return id;
+}
+
+/** Removes one snapshot (P31-01: a copy taken for a restore that was then refused, so it does not push out older ones). */
+export async function deleteSnapshot(id: string, snapName = SNAPSHOT_DB_NAME): Promise<void> {
+  const snap = new SnapshotDB(snapName);
+  try { await snap.snapshots.delete(id); } finally { snap.close(); }
 }
 
 export async function latestSnapshot(snapName = SNAPSHOT_DB_NAME) {
