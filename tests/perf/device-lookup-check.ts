@@ -4,6 +4,10 @@
  * Use in a Safari PRIVATE tab at https://elrawy7.github.io/weight-app/?e2e with Web Inspector (Mac) – never in the
  * installed app. Step 1 `weightDeviceCheck.insert()` (refuses if the tab's database already holds workouts), then
  * reload the tab, step 2 `weightDeviceCheck.measure()`: 8 cold + 104 warm lookups, min / p50 / p95 / p99 / max.
+ * P31-06: repeat step 2 after each of 4 reloads (4 × 8 = 32 cold samples, as in CI). Every result carries a run id, the
+ * exact build (the hashed script files the page loaded, which the production artifact manifest lists), the dataset
+ * counts at measurement time and every raw sample, so it can be tied to one build and re-evaluated. Private-tab
+ * performance measurement is NOT installed-app acceptance; that is the separate checklist.
  */
 import { generateSynthetic } from './synthetic';
 
@@ -37,7 +41,16 @@ async function measure() {
   const cold: number[] = [], warm: number[] = [];
   for (const id of ids) { const s = performance.now(); await api.previousPerformance(db, id, before); cold.push(performance.now() - s); }
   for (let r = 0; r < 13; r++) for (const id of ids) { const s = performance.now(); await api.previousPerformance(db, id, before); warm.push(performance.now() - s); }
-  const out = { userAgent: navigator.userAgent, cold: dist(cold), warm: dist(warm), target: 'NFR-PERF-04 < 20 ms', met: Math.max(...warm, ...cold) < 20 };
+  const counts: Record<string, number> = {};
+  for (const n of ['sessions', 'sessionExercises', 'sets', 'exercises']) counts[n] = await (db as unknown as Record<string, { count: () => Promise<number> }>)[n].count();
+  const raw = (a: number[]) => a.map((x) => Math.round(x * 100) / 100);
+  const out = {
+    protocol: 'NFR-PERF-04 device protocol v2 (P31-06)', runId: crypto.randomUUID(), measuredAt: new Date().toISOString(), context: 'Safari private tab, ?e2e, synthetic data',
+    page: location.href, build: { scripts: [...document.scripts].map((x) => x.src).filter(Boolean), styles: [...document.querySelectorAll('link[rel=stylesheet]')].map((x) => (x as HTMLLinkElement).href) },
+    userAgent: navigator.userAgent, dataset: counts, exercisesMeasured: ids.length,
+    cold: dist(cold), warm: dist(warm), rawMs: { cold: raw(cold), warm: raw(warm) },
+    target: 'NFR-PERF-04: every lookup < 20 ms (strict, raw maximum)', met: Math.max(...warm, ...cold) < 20,
+  };
   console.log(JSON.stringify(out, null, 2));
   return out;
 }
