@@ -69,3 +69,45 @@ test('P31-01: when another tab restores a backup, open app tabs reload (the rest
   await Promise.all(reloads);
   for (const p of [a, b]) expect(await p.evaluate(() => (window as unknown as { __mark?: number }).__mark)).toBeUndefined();
 });
+
+/* P31-02 race (Codex review of 0948fe7): another connection creates or upgrades the database AFTER the app's start-up
+   inspection and BEFORE its writable open. Injected in the page: the first versioned open of 'weight' is preceded by a
+   competing upgrade, which IndexedDB completes first. The app must refuse and leave the competitor's database exactly
+   as the competitor left it (no patch to version + 1, no added stores). */
+async function armRace(page: Page, competitorVersion: number) {
+  await page.addInitScript((cv) => {
+    const f = indexedDB; const realOpen = f.open.bind(f); let fired = false;
+    (f as IDBFactory & { open: IDBFactory['open'] }).open = ((name: string, version?: number) => {
+      if (!fired && name === 'weight' && version !== undefined && !location.search.includes('norace')) {
+        fired = true;
+        const c = realOpen('weight', cv);
+        c.onupgradeneeded = () => { if (!c.result.objectStoreNames.contains('raceStore')) c.result.createObjectStore('raceStore', { keyPath: 'id' }).put({ id: 'r1', marker: 'competitor' }); };
+        c.onsuccess = () => c.result.close();
+      }
+      return version === undefined ? realOpen(name) : realOpen(name, version);
+    }) as IDBFactory['open'];
+  }, competitorVersion);
+}
+
+test('P31-02 race: a concurrent upgrade after inspection (existing database) is refused, nothing patched', async ({ page }) => {
+  await page.goto('./');
+  await expect(page.getByTestId('today-date')).toBeVisible(); // the app's own v1 database exists
+  await armRace(page, 99);
+  await page.goto('./');
+  await expect(page.getByTestId('recovery-screen')).toBeVisible();
+  await page.goto(`${STATIC}?norace`);
+  const after = JSON.parse(await rawState(page));
+  expect(after.version).toBe(99);                 // the competitor's version, not 100
+  expect(after.names).toContain('raceStore');
+  expect(after.raceStore.rows).toEqual([{ id: 'r1', marker: 'competitor' }]);
+});
+
+test('P31-02 race: a concurrent creation during a fresh install is refused, the other database untouched', async ({ page }) => {
+  await armRace(page, 120);
+  await page.goto('./');
+  await expect(page.getByTestId('recovery-screen')).toBeVisible();
+  await page.goto(`${STATIC}?norace`);
+  const after = JSON.parse(await rawState(page));
+  expect(after.version).toBe(120);
+  expect(after.names).toEqual(['raceStore']);     // no Dexie store was added
+});

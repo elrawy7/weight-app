@@ -61,6 +61,42 @@ function storesAt(versions: SchemaVersion[], version: number): Record<string, st
 
 const idbFactory = (): IDBFactory => (Dexie.dependencies.indexedDB ?? indexedDB) as IDBFactory;
 
+/** Why the guarded factory refused an open (P31-02 race); read by openDatabase to report the refusal. */
+export interface OpenGate { refused: string | null }
+
+/**
+ * P31-02 race: the ONLY IndexedDB factory this build's main database is opened with. Every open Dexie issues passes here:
+ *  - an open WITHOUT a version (Dexie's fallback after VersionError) is refused – it could open a newer database;
+ *  - an open at any version other than this build's native target is refused – Dexie's "schema patch" (version + 1);
+ *  - a version-change transaction that starts from any version not in `allowedOld` is aborted before Dexie's upgrade
+ *    code runs, so nothing it would create can commit (fresh creation is 0; a supported upgrade is the version that
+ *    was inspected and snapshotted).
+ * Because IndexedDB itself enforces these at the moment of the real open, a database changed by another connection
+ * after inspection can no longer be opened for writing or modified by this build.
+ */
+export function guardedFactory(nativeTarget: number, allowedOld: ReadonlySet<number>, gate: OpenGate, base: IDBFactory = idbFactory()): IDBFactory {
+  const refuse = (why: string): never => { gate.refused = why; throw new Error(`P31-02: refused to open the database (${why})`); };
+  const open = (name: string, version?: number): IDBOpenDBRequest => {
+    if (version === undefined) return refuse('open without a version');
+    if (version !== nativeTarget) return refuse(`open at version ${version / 10}, this build opens only ${nativeTarget / 10}`);
+    const req = base.open(name, version);
+    req.addEventListener('upgradeneeded', (e) => {
+      const old = (e as IDBVersionChangeEvent).oldVersion;
+      if (allowedOld.has(old)) return;
+      gate.refused = `upgrade from unexpected version ${old / 10}`;
+      e.stopImmediatePropagation();
+      req.transaction?.abort();
+    });
+    return req;
+  };
+  return {
+    open: open as IDBFactory['open'],
+    deleteDatabase: (name: string) => base.deleteDatabase(name),
+    cmp: (a: unknown, b: unknown) => base.cmp(a, b),
+    databases: () => base.databases(),
+  } as IDBFactory;
+}
+
 /** Reads the structure of an open native connection (read-only). */
 function shapeOf(idb: IDBDatabase): Record<string, StoreShape> {
   const names = [...idb.objectStoreNames];
@@ -240,8 +276,11 @@ export async function openDatabase(name = DB_NAME, versions: SchemaVersion[] = S
   if (disk > 0 && disk < target) {
     snapshotId = await takeSnapshot(`schema upgrade v${disk} → v${target}`, target, name, snapName);
   }
-  db = new WeightDB(name, versions);
-  const changed = () => refuse(new IncompatibleDatabaseError('changed', foundNative, nativeTarget), foundNative);
+  // fresh creation (0) is allowed only if nothing existed; a supported upgrade only from the inspected (snapshotted) version
+  const allowedOld = new Set<number>(foundNative > 0 && foundNative < nativeTarget ? [0, foundNative] : foundNative === 0 ? [0] : []);
+  const gate: OpenGate = { refused: null };
+  db = new WeightDB(name, versions, guardedFactory(nativeTarget, allowedOld, gate));
+  const changed = () => refuse(new IncompatibleDatabaseError('changed', foundNative, nativeTarget, gate.refused ? [gate.refused] : []), foundNative);
   if (raced) return changed();
   try {
     await db.open();
@@ -260,7 +299,7 @@ export async function openDatabase(name = DB_NAME, versions: SchemaVersion[] = S
     return { ok: true, db, upgradedFrom: disk > 0 && disk < target ? disk : null, snapshotId };
   } catch (e) {
     db.close({ disableAutoOpen: true });
-    if (raced) return changed();
+    if (raced || gate.refused) return changed();
     return { ok: false, error: e instanceof Error ? e : new Error(String(e)), onDiskVersion: disk, snapshotId };
   } finally {
     guard?.close();
