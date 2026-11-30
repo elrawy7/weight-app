@@ -3,6 +3,7 @@
  * ZIP layout: manifest.json · data.json · photos/<id>.<ext> · csv/{sessions,sets,body}.csv
  */
 import type JSZipT from 'jszip';
+import { DATA_CHANNEL_NAME } from '../../db/flavour';
 import { z } from 'zod';
 import type { WeightDB } from '../../db/schema';
 import { CURRENT_SCHEMA_VERSION, DATA_STORES, SCHEMA_V1 } from '../../db/schema';
@@ -354,7 +355,7 @@ export async function restoreBackup(db: WeightDB, pv: RestorePreview): Promise<{
 }
 
 /** P31-01: tells other open tabs of this app that all data was replaced by a restore. */
-export const DATA_CHANNEL = 'weight-data';
+export const DATA_CHANNEL = DATA_CHANNEL_NAME;
 /** Identifies this tab, so the tab that restored does not reload itself. */
 export const TAB_ID = Math.random().toString(36).slice(2);
 export function announceDataReplaced(): void {
