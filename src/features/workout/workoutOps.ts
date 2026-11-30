@@ -124,7 +124,7 @@ export interface StartArgs { programId?: ID; templateId?: ID; week: number | nul
 
 /** WO-01 + PROG-06/BR-SES-01: snapshot targets from the template and freeze previous performance per exercise. */
 /** Tables a workout is built from – one read-write transaction over them makes creation atomic (A-01/A-02). */
-const buildTables = (db: WeightDB) => [db.sessions, db.sessionExercises, db.sets, db.exercises, db.templateExercises, db.templates];
+export const buildTables = (db: WeightDB) => [db.sessions, db.sessionExercises, db.sets, db.exercises, db.templateExercises, db.templates];
 /** Runs `fn` in the read-write transaction workouts are built in (A-01) – for other creation paths (repeat). */
 export const inBuildTransaction = <T>(db: WeightDB, fn: () => Promise<T>): Promise<T> => db.transaction('rw', buildTables(db), fn);
 
@@ -138,6 +138,12 @@ export function startWorkout(db: WeightDB, a: StartArgs): Promise<WorkoutSession
   return db.transaction('rw', buildTables(db), () => startWorkoutTx(db, a));
 }
 
+
+/** Creates the workout inside the caller's read-write transaction, which must include buildTables (P31-04). */
+export function startWorkoutInTransaction(db: WeightDB, a: StartArgs): Promise<WorkoutSession> {
+  if (a.date > a.today) return Promise.reject(new WorkoutError('You can only log today or a past day.'));
+  return startWorkoutTx(db, a);
+}
 
 async function startWorkoutTx(db: WeightDB, a: StartArgs): Promise<WorkoutSession> {
   const running = await activeSession(db);

@@ -7,7 +7,7 @@ import { useDb, useSettings } from '../../app/db';
 import { t, type MsgKey } from '../../i18n';
 import { PageHeader, Section, ConfirmSheet, StatCard } from '../../components/ui';
 import { BackupIndicator } from '../../components/banners';
-import { createBackup, deliverFile, inspectBackup, recordBackup, restoreBackup, BackupError, type RestorePreview } from './backup';
+import { createBackup, deliverFile, inspectBackup, recordBackup, restoreBackup, BackupError, StaleRestoreError, type RestorePreview } from './backup';
 
 declare const __APP_VERSION__: string;
 const SHOWN = ['sessions', 'sets', 'exercises', 'templates', 'bodyMeasurements', 'progressPhotos'] as const;
@@ -45,7 +45,11 @@ export function BackupPage() {
       setConfirm(false); setPv(null);
       setMsg(r.status === 'identical' ? { color: 'blue', text: t('backup.identical') } : { color: 'mint', text: t('backup.restored', { n: r.records }) });
       notifications.show({ message: t('common.done'), icon: <IconCheck size={16} /> });
-    } catch (e) { setMsg({ color: 'red', text: e instanceof Error ? e.message : t('common.error') }); } finally { setBusy(false); }
+    } catch (e) {
+      // P31-01: the confirmation no longer matches this device's data – the preview must be checked again
+      if (e instanceof StaleRestoreError) { setConfirm(false); setPv(null); resetRef.current?.(); }
+      setMsg({ color: 'red', text: e instanceof Error ? e.message : t('common.error') });
+    } finally { setBusy(false); }
   };
 
   return (

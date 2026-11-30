@@ -7,7 +7,9 @@ import { z } from 'zod';
 import type { WeightDB } from '../../db/schema';
 import { CURRENT_SCHEMA_VERSION, DATA_STORES, SCHEMA_V1 } from '../../db/schema';
 import { maintenance } from '../progress/recordsOps';
-import { takeSnapshot } from '../../db/open';
+import { finalizePendingSnapshot, newSnapshotId, PENDING_SNAPSHOT_KEY } from '../../db/open';
+export { PENDING_SNAPSHOT_KEY };
+import { dataRevision } from '../../db/revision';
 import { sha256Hex, canonicalJson } from '../../domain/hash';
 import { nowIso } from '../../domain/dates';
 import { uuidv7 } from '../../domain/uuid';
@@ -18,6 +20,15 @@ const loadZip = async () => (await import('jszip')).default;
 export const BACKUP_FORMAT = 'weight-backup';
 export const BACKUP_FORMAT_VERSION = 1;
 export class BackupError extends Error {}
+/**
+ * P31-01: the data on this device changed after the backup was checked (or while the restore was preparing its recovery
+ * copy) – for example a workout saved in another tab. Nothing was replaced; check the backup again.
+ */
+export class StaleRestoreError extends BackupError {
+  constructor(readonly stage: 'before-snapshot' | 'before-replace') {
+    super('Your data changed while the restore was being prepared (for example a workout saved in another tab). Nothing was replaced. Check the backup again and confirm.');
+  }
+}
 
 const ManifestZ = z.object({
   format: z.literal(BACKUP_FORMAT), formatVersion: z.number().int(), schemaVersion: z.number().int(), appVersion: z.string(), createdAt: z.string(),
@@ -36,13 +47,46 @@ const csv = (header: string[], rows: unknown[][]) => [header.join(','), ...rows.
  */
 export const OPTIONAL_STORES: Record<number, string[]> = { 1: [] };
 
+/** Every store of the open database, read inside the CURRENT transaction (the caller provides it). */
+async function readAllInTx(db: WeightDB): Promise<Record<string, unknown[]>> {
+  const out: Record<string, unknown[]> = {};
+  for (const t of db.tables) out[t.name] = await t.toArray();
+  return out;
+}
+/** P31-01: every store in ONE read-only transaction, with its revision. */
+async function readConsistent(db: WeightDB): Promise<{ rows: Record<string, unknown[]>; revision: string }> {
+  const rows = await db.transaction('r', db.tables, () => readAllInTx(db));
+  return { rows, revision: dataRevision(rows) };
+}
+
+/**
+ * P31-01: revision INCLUDING the actual bytes of every Blob (photos), so an image replaced by a different one of the same
+ * size and type is detected. Computed outside any transaction (hashing is asynchronous); the synchronous dataRevision
+ * guards the replacement transaction itself, and the recovery copy is taken inside that transaction.
+ */
+export async function contentRevision(stores: Record<string, unknown[]>): Promise<string> {
+  const parts = [dataRevision(stores)];
+  for (const name of Object.keys(stores).sort()) {
+    for (const r of stores[name] ?? []) {
+      if (!r || typeof r !== 'object') continue;
+      for (const k of Object.keys(r).sort()) {
+        const v = (r as Record<string, unknown>)[k];
+        if (typeof Blob !== 'undefined' && v instanceof Blob) parts.push(`${name}.${k}:${await sha256Hex(new Uint8Array(await v.arrayBuffer()))}`);
+      }
+    }
+  }
+  return parts.join('|');
+}
+
+/** Test seam (P31-01 INV-S4): runs right after the replacement transaction commits, before the copy is moved. */
+export const __testHooks: { afterReplace?: () => void } = {};
+
 /** R-03: all stores are read in ONE read-only transaction – a consistent snapshot, even with another tab writing. */
 async function collect(db: WeightDB) {
-  const snapshot = await db.transaction('r', db.tables.filter((t) => DATA_STORES.includes(t.name)), async () => {
-    const out: Record<string, Record<string, unknown>[]> = {};
-    for (const name of DATA_STORES) out[name] = await db.table(name).toArray();
-    return out;
-  });
+  const { rows: all, revision } = await readConsistent(db);
+  // a pending recovery copy (P31-01) is never part of a backup or of the "same data" comparison
+  all.kv = ((all.kv ?? []) as { key: string }[]).filter((k) => k.key !== PENDING_SNAPSHOT_KEY);
+  const snapshot = Object.fromEntries(DATA_STORES.map((n) => [n, (all[n] ?? []) as Record<string, unknown>[]]));
   const data: Record<string, unknown[]> = {};
   const photos: { path: string; blob: Blob }[] = [];
   for (const name of DATA_STORES) {
@@ -59,7 +103,7 @@ async function collect(db: WeightDB) {
       data[name] = rows; // history of backups is kept
     } else data[name] = rows;
   }
-  return { data, photos };
+  return { data, photos, revision, rows: all };
 }
 
 export interface BackupResult { blob: Blob; fileName: string; manifest: Manifest }
@@ -144,6 +188,10 @@ export interface RestorePreview {
   manifest: Manifest; counts: Record<string, number>; identicalToCurrent: boolean; data: Record<string, unknown[]>; photos: Map<string, Blob>;
   /** R-03: false only for a backup made before canonical version 3 whose fingerprint cannot be recomputed. */
   fingerprintVerified: boolean;
+  /** P31-01: revision of this device's data when the backup was checked; the restore is bound to it. */
+  baseRevision: string;
+  /** P31-01: the same, including the bytes of every photo (detects a same-size, same-type image replacement). */
+  baseContentRevision: string;
 }
 
 /**
@@ -229,7 +277,7 @@ export async function inspectBackup(db: WeightDB, file: Blob): Promise<RestorePr
   const identical = manifest.canonicalVersion !== undefined
     ? (await fingerprint(current.data, fpVersion)) === manifest.dataSha256
     : (await sha256Hex(canonicalJson(stripVolatile(current.data, 1)))) === manifest.dataSha256 || (await sha256Hex(canonicalJson(stripVolatile(current.data, 2)))) === manifest.dataSha256;
-  return { manifest, counts: Object.fromEntries(DATA_STORES.map((s) => [s, (parsed.stores[s] ?? []).length])), identicalToCurrent: identical, data: parsed.stores, photos, fingerprintVerified };
+  return { manifest, counts: Object.fromEntries(DATA_STORES.map((s) => [s, (parsed.stores[s] ?? []).length])), identicalToCurrent: identical, data: parsed.stores, photos, fingerprintVerified, baseRevision: current.revision, baseContentRevision: await contentRevision(withoutPending(current.rows)) };
 }
 
 type Rule = (v: unknown) => boolean;
@@ -291,14 +339,29 @@ export function checkIntegrity(st: Record<string, unknown[]>): void {
 }
 
 /**
- * Atomic restore (BAK-02 AC2): snapshot → clear all stores → write the backup, in ONE transaction.
- * If the content is identical to what is already on the device, nothing is written (AC3).
+ * Atomic restore (BAK-02 AC2), safe against concurrent writers (P31-01):
+ *  1. read every store in one read-only transaction; its revision – including the bytes of every photo – must equal the
+ *     one the user confirmed (else refuse; nothing is written anywhere);
+ *  2. in ONE read-write transaction over every store: re-read and refuse if anything changed since step 1; otherwise
+ *     keep the exact rows being replaced as the recovery copy (kv, same transaction), clear all stores, write the backup;
+ *  3. move the recovery copy to the snapshot database, then keep the three newest snapshots.
+ * A refused or failed restore therefore never adds, replaces or evicts a snapshot. If the app stops after step 2, the
+ * next start-up completes step 3 (maintenance). If the content is identical to what is on the device, nothing is
+ * written (AC3).
  */
 export async function restoreBackup(db: WeightDB, pv: RestorePreview): Promise<{ status: 'restored' | 'identical'; records: number; snapshotId: string | null }> {
   if (pv.identicalToCurrent) return { status: 'identical', records: 0, snapshotId: null };
-  const snapshotId = await takeSnapshot('before restore', CURRENT_SCHEMA_VERSION, db.name);
+  // 1. still the data the user confirmed – including the bytes of every photo
+  const before = await readConsistent(db);
+  if (before.revision !== pv.baseRevision || (await contentRevision(withoutPending(before.rows))) !== pv.baseContentRevision) throw new StaleRestoreError('before-snapshot');
+  const snapshotId = newSnapshotId();
   let records = 0;
+  // 2. ONE read-write transaction: re-check, keep the exact rows being replaced as the recovery copy, replace.
+  //    Nothing can commit in between (IndexedDB serialises it against every other connection), so the copy is exactly
+  //    what is replaced – including a photo swapped for one of the same size and type after step 1.
   await db.transaction('rw', db.tables, async () => {
+    const replaced = await readAllInTx(db);
+    if (dataRevision(replaced) !== before.revision) throw new StaleRestoreError('before-replace');
     for (const t of db.tables) await t.clear();
     for (const s of DATA_STORES) {
       let rows = (pv.data[s] ?? []) as Record<string, unknown>[];
@@ -309,10 +372,33 @@ export async function restoreBackup(db: WeightDB, pv: RestorePreview): Promise<{
       records += rows.length;
     }
     await db.kv.put({ key: 'lastRestoreHash', value: pv.manifest.dataSha256 });
+    await db.kv.put({ key: PENDING_SNAPSHOT_KEY, value: { id: snapshotId, createdAt: nowIso(), fromVersion: db.verno, toVersion: CURRENT_SCHEMA_VERSION, reason: 'before restore', data: withoutPending(replaced) } });
   });
+  // a refused or failed restore never reaches this point: no snapshot was written, none was removed
+  __testHooks.afterReplace?.();
+  // 3. move the copy to the snapshot database, then apply retention (if the app stops first, start-up does this)
+  await finalizePendingSnapshot(db);
+  // P31-01: other open tabs still show (and could write from) the replaced data – they reload
+  announceDataReplaced();
   // E / A-03: the same repair as at start-up (stale rest timer, unfinished records recompute)
   await maintenance(db, { rebuildIfMissing: false }); // a full rebuild, if needed, happens at the next start
   return { status: 'restored', records, snapshotId };
+}
+
+/** Rows without a pending recovery copy (it is bookkeeping, never data). */
+function withoutPending(rows: Record<string, unknown[]>): Record<string, unknown[]> {
+  return { ...rows, kv: ((rows.kv ?? []) as { key: string }[]).filter((k) => k.key !== PENDING_SNAPSHOT_KEY) };
+}
+
+/** P31-01: tells other open tabs of this app that all data was replaced by a restore. */
+export const DATA_CHANNEL = 'weight-data';
+/** Identifies this tab, so the tab that restored does not reload itself. */
+export const TAB_ID = Math.random().toString(36).slice(2);
+export function announceDataReplaced(): void {
+  if (typeof BroadcastChannel === 'undefined') return;
+  const ch = new BroadcastChannel(DATA_CHANNEL);
+  ch.postMessage({ type: 'restored', from: TAB_ID });
+  ch.close();
 }
 
 /** iOS share sheet when available (BAK-01 AC1), download otherwise. */

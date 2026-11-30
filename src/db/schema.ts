@@ -70,8 +70,9 @@ export class WeightDB extends Dexie {
   migrations!: Table<T.MigrationRecord, string>;
   kv!: Table<T.KV, string>;
 
-  constructor(name = DB_NAME, versions: SchemaVersion[] = SCHEMA_VERSIONS) {
-    super(name, { cache: 'disabled' });
+  /** `idb` (P31-02): the guarded IndexedDB factory openDatabase supplies; tests and tools may omit it. */
+  constructor(name = DB_NAME, versions: SchemaVersion[] = SCHEMA_VERSIONS, idb?: IDBFactory) {
+    super(name, idb ? { cache: 'disabled', indexedDB: idb } : { cache: 'disabled' });
     for (const v of versions) {
       const ver = this.version(v.version).stores(v.stores);
       if (v.upgrade) ver.upgrade(v.upgrade);

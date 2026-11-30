@@ -9,6 +9,7 @@ import type { Exercise, ID, PersonalRecord, WorkoutSession, WorkoutSessionExerci
 import { detectPRs, perfVolume, sessionVolumePRs, type Performance, type PREvent } from '../../domain/records';
 import { getSettings } from '../../db/defaults';
 import { freezeTemplateNames } from '../workout/sessionNames';
+import { finalizePendingSnapshot } from '../../db/open';
 
 /**
  * Version of the rules stored records were built with. R-05: bumped to 2 for the Phase 3.1 rule changes
@@ -263,6 +264,7 @@ export async function purgeDiscarded(db: WeightDB, now = Date.now()): Promise<nu
  * Returns what it repaired (for diagnostics and tests).
  */
 export async function maintenance(db: WeightDB, o: { rebuildIfMissing?: boolean; records?: boolean } = {}): Promise<{ purged: number; staleTimer: boolean; recomputed: 'none' | 'dirty' | 'all' }> {
+  await finalizePendingSnapshot(db); // P31-01: a restore interrupted after its replacement committed
   const purged = o.rebuildIfMissing === false ? 0 : await purgeDiscarded(db);
   await freezeTemplateNames(db); // E: one-time backfill for workouts logged before names were frozen
   let staleTimer = false;

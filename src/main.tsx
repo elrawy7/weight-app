@@ -12,6 +12,7 @@ import { ensureSeed } from './db/seed';
 import { requestPersistence } from './features/settings/storage';
 import { initServiceWorker } from './pwa/update';
 import { maintainRecords, maintenance } from './features/progress/recordsOps';
+import { DATA_CHANNEL, TAB_ID } from './features/backup/backup';
 import { previousPerformance } from './features/workout/workoutOps';
 import { historyFor } from './features/workout/suggestionCtx';
 
@@ -19,7 +20,8 @@ const root = createRoot(document.getElementById('root')!);
 
 async function boot() {
   initServiceWorker();
-  const r = await openDatabase();
+  // P31-02: if another tab changes the database version while this one runs, this tab stops and explains
+  const r = await openDatabase(undefined, undefined, undefined, { onVersionChange: (err) => root.render(<MantineProvider theme={theme} defaultColorScheme="dark"><RecoveryScreen error={err} /></MantineProvider>) });
   if (!r.ok) {
     root.render(<MantineProvider theme={theme} defaultColorScheme="dark"><RecoveryScreen error={r.error} /></MantineProvider>);
     return;
@@ -37,6 +39,9 @@ async function boot() {
   (window as unknown as { __weightDb?: unknown }).__weightDb = e2e ? r.db : undefined;
   // R-06: test hooks for the performance run (the real lookups, timed in the page)
   (window as unknown as { __weightPerfApi?: unknown }).__weightPerfApi = e2e ? { previousPerformance, historyFor } : undefined;
+  // P31-01: another tab restored a backup – this tab's screens show replaced data, so it reloads (nothing is lost:
+  // everything is in the database)
+  if (typeof BroadcastChannel !== 'undefined') new BroadcastChannel(DATA_CHANNEL).onmessage = (m) => { const d = m.data as { type?: string; from?: string }; if (d?.type === 'restored' && d.from !== TAB_ID) location.reload(); };
   root.render(<StrictMode><App db={r.db} /></StrictMode>);
   // R-05 / R-06: a records (re)build – e.g. the one-time rebuild after an update – must not delay start-up. Screens
   // update live when it commits; until then the dirty marker / version keep it pending (it resumes on next start).
