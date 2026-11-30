@@ -89,9 +89,14 @@ async function armRace(page: Page, competitorVersion: number) {
   }, competitorVersion);
 }
 
-test('P31-02 race: a concurrent upgrade after inspection (existing database) is refused, nothing patched', async ({ page }) => {
-  await page.goto('./');
-  await expect(page.getByTestId('today-date')).toBeVisible(); // the app's own v1 database exists
+test('P31-02 race: a concurrent upgrade after inspection (existing database) is refused, nothing patched', async ({ page, context }) => {
+  // the app's own v1 database is created in a separate page that is then CLOSED: a previous document of the same page
+  // can stay alive in the back-forward cache with its connection open (WebKit), which would block every upgrade –
+  // a different situation from the race tested here (CI run 46411549367, WebKit)
+  const setup = await context.newPage();
+  await setup.goto('./');
+  await expect(setup.getByTestId('today-date')).toBeVisible();
+  await setup.close();
   await armRace(page, 99);
   await page.goto('./');
   await expect(page.getByTestId('recovery-screen')).toBeVisible();
