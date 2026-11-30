@@ -20,6 +20,8 @@ export default defineConfig({
   retries: process.env.CI ? 1 : 0,
   outputDir: `${runDir}/test-results`,
   reporter: [['list'], ['html', { open: 'never', outputFolder: `${runDir}/playwright-report` }], ['json', { outputFile: `${runDir}/results.json` }]],
+  // PRV-1 (owner-authorized 30 Nov): never record commit author details (names, e-mail) in public CI test reports
+  captureGitInfo: { commit: false, diff: false },
   use: { baseURL: 'http://localhost:4180/weight-app/', trace: 'retain-on-failure', serviceWorkers: 'allow', timezoneId: 'Etc/GMT-3', locale: 'en-GB' },
   webServer: { command: 'node scripts/serve.mjs', url: 'http://localhost:4180/weight-app/', reuseExistingServer: true, timeout: 20_000 },
   projects: [
