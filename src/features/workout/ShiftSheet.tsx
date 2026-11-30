@@ -9,6 +9,7 @@ import { useDb } from '../../app/db';
 import { t } from '../../i18n';
 import { formatDate } from '../../domain/dates';
 import { planForDate } from '../../domain/schedule';
+import { ShiftError } from '../../domain/reschedule';
 import * as R from '../../db/repos';
 import { previewShift, startFromDay, undoShift, type ShiftPreview } from './planShift';
 
@@ -51,6 +52,8 @@ export function ShiftSheet({ source, today, onClose }: { source: string | null; 
       }
     } catch (e) {
       notifications.show({ color: 'red', message: e instanceof Error ? e.message : t('common.error') });
+      // P31-04: a refused (stale) confirmation shows the CURRENT moves, so the user confirms again what will happen
+      if (e instanceof ShiftError) { setPlan(null); previewShift(db, today, source).then(setPlan).catch((err: unknown) => setBlocked(err instanceof Error ? err.message : t('common.error'))); }
     } finally { setBusy(false); }
   };
 
