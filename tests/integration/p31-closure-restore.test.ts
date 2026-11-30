@@ -125,17 +125,17 @@ describe('P31-01 – restore and concurrent writers', () => {
     other.close(); db.close();
   });
 
-  it('a failure inside the replacement transaction leaves live data unchanged and the snapshot consistent (INV-R3)', async () => {
+  it('a failure inside the replacement transaction leaves live data unchanged and adds no snapshot (INV-R3; INV-S1 since the Codex review of 0948fe7)', async () => {
     const { db, other, blob } = await scenario();
     const beforeRev = dataRevision(await allRows(db));
+    const latestBefore = (await latestSnapshot(SNAPSHOT_DB_NAME))?.id ?? null;
     const pv = await B.inspectBackup(db, blob);
     const orig = db.table('sets').bulkAdd.bind(db.table('sets'));
     (db.table('sets') as unknown as { bulkAdd: unknown }).bulkAdd = () => Promise.reject(new Error('simulated failure'));
     await expect(B.restoreBackup(db, pv)).rejects.toThrow('simulated failure');
     (db.table('sets') as unknown as { bulkAdd: unknown }).bulkAdd = orig;
     expect(dataRevision(await allRows(db))).toBe(beforeRev);
-    const snap = await latestSnapshot(SNAPSHOT_DB_NAME);
-    expect(dataRevision(snap!.data)).toBe(beforeRev);
+    expect((await latestSnapshot(SNAPSHOT_DB_NAME))?.id ?? null).toBe(latestBefore); // a failed restore writes no snapshot
     other.close(); db.close();
   });
 

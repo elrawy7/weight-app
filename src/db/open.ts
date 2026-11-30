@@ -8,6 +8,7 @@
 import Dexie from 'dexie';
 import { WeightDB, SnapshotDB, DB_NAME, SNAPSHOT_DB_NAME, SCHEMA_VERSIONS, type SchemaVersion } from './schema';
 import { nowIso } from '../domain/dates';
+import { uuidv7 } from '../domain/uuid';
 
 export type OpenResult =
   | { ok: true; db: WeightDB; upgradedFrom: number | null; snapshotId: string | null }
@@ -185,23 +186,57 @@ export async function exportRaw(name = DB_NAME): Promise<{ version: number; data
  */
 export async function takeSnapshot(reason: string, toVersion: number, name = DB_NAME, snapName = SNAPSHOT_DB_NAME, pre?: { version: number; data: Record<string, unknown[]> }): Promise<string> {
   const raw = pre ?? (await exportRaw(name));
-  const snap = new SnapshotDB(snapName);
-  const id = `snap_${Date.now()}`;
-  try {
-    await snap.snapshots.put({ id, createdAt: nowIso(), fromVersion: raw.version, toVersion, reason, data: raw.data });
-    // keep the 3 most recent snapshots
-    const all = await snap.snapshots.orderBy('createdAt').reverse().primaryKeys();
-    if (all.length > 3) await snap.snapshots.bulkDelete(all.slice(3));
-  } finally {
-    snap.close();
-  }
+  const id = newSnapshotId();
+  await writeSnapshot({ id, createdAt: nowIso(), fromVersion: raw.version, toVersion, reason, data: raw.data }, snapName);
   return id;
 }
 
-/** Removes one snapshot (P31-01: a copy taken for a restore that was then refused, so it does not push out older ones). */
+/** P31-01: collision-safe snapshot id (time-ordered UUIDv7 with random bits – two in the same millisecond differ). */
+export const newSnapshotId = () => `snap_${uuidv7()}`;
+
+/** Writes (or re-writes, idempotently) one snapshot. Never removes another one – retention runs only after success. */
+export async function writeSnapshot(row: { id: string; createdAt: string; fromVersion: number; toVersion: number; reason: string; data: Record<string, unknown[]> }, snapName = SNAPSHOT_DB_NAME): Promise<void> {
+  const snap = new SnapshotDB(snapName);
+  try {
+    await snap.snapshots.put(row);
+    if (!(await snap.snapshots.get(row.id))) throw new Error('The recovery copy could not be saved.');
+  } finally { snap.close(); }
+}
+
+/** Keeps the `keep` most recent snapshots. Called only after an operation that needed its snapshot has succeeded. */
+export async function pruneSnapshots(keep = 3, snapName = SNAPSHOT_DB_NAME): Promise<void> {
+  const snap = new SnapshotDB(snapName);
+  try {
+    const all = await snap.snapshots.orderBy('createdAt').reverse().toArray();
+    const order = all.sort((a, b) => (a.createdAt === b.createdAt ? b.id.localeCompare(a.id) : b.createdAt.localeCompare(a.createdAt))).map((x) => x.id);
+    if (order.length > keep) await snap.snapshots.bulkDelete(order.slice(keep));
+  } finally { snap.close(); }
+}
+
+/** Removes one snapshot. */
 export async function deleteSnapshot(id: string, snapName = SNAPSHOT_DB_NAME): Promise<void> {
   const snap = new SnapshotDB(snapName);
   try { await snap.snapshots.delete(id); } finally { snap.close(); }
+}
+
+/**
+ * P31-01: a restore writes its recovery copy (the exact rows it replaced) into the main database's kv store INSIDE the
+ * replacement transaction, under this key; afterwards it is moved to the snapshot database. If the app stops in between,
+ * the next start-up (maintenance) moves it. Excluded from backups.
+ */
+export const PENDING_SNAPSHOT_KEY = 'pendingRecoverySnapshot';
+
+/** Moves a pending recovery copy to the snapshot database, then applies retention. Returns its id, or null if none. */
+export async function finalizePendingSnapshot(db: WeightDB, snapName = SNAPSHOT_DB_NAME): Promise<string | null> {
+  const p = (await db.kv.get(PENDING_SNAPSHOT_KEY))?.value as { id: string; createdAt: string; fromVersion: number; toVersion: number; reason: string; data: Record<string, unknown[]> } | undefined;
+  if (!p) return null;
+  await writeSnapshot(p, snapName);                      // idempotent: same id if this runs twice
+  await db.transaction('rw', db.kv, async () => {
+    const cur = (await db.kv.get(PENDING_SNAPSHOT_KEY))?.value as { id?: string } | undefined;
+    if (cur?.id === p.id) await db.kv.delete(PENDING_SNAPSHOT_KEY);
+  });
+  await pruneSnapshots(3, snapName);
+  return p.id;
 }
 
 export async function latestSnapshot(snapName = SNAPSHOT_DB_NAME) {
@@ -291,6 +326,7 @@ export async function openDatabase(name = DB_NAME, versions: SchemaVersion[] = S
       db.close({ disableAutoOpen: true });
       return refuse(new IncompatibleDatabaseError(idb.version > nativeTarget ? 'newer' : 'structure', idb.version, nativeTarget, after), idb.version);
     }
+    if (snapshotId) await pruneSnapshots(3, snapName); // retention only after the upgrade it protected has succeeded
     db.on('versionchange', () => {
       db.close({ disableAutoOpen: true });
       o.onVersionChange?.(new IncompatibleDatabaseError('changed', nativeTarget, nativeTarget));
