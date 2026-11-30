@@ -1,8 +1,8 @@
 import Dexie, { type Table } from 'dexie';
 import type * as T from './types';
 
-export const DB_NAME = 'weight';
-export const SNAPSHOT_DB_NAME = 'weight-snapshots';
+import { DB_NAME, SNAPSHOT_DB_NAME } from './flavour';
+export { DB_NAME, SNAPSHOT_DB_NAME };
 
 /** Store definitions per schema version. Append a new entry for every schema change (never edit an old one). */
 export interface SchemaVersion {

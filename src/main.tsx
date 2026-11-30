@@ -15,10 +15,12 @@ import { maintainRecords, maintenance } from './features/progress/recordsOps';
 import { DATA_CHANNEL, TAB_ID } from './features/backup/backup';
 import { previousPerformance } from './features/workout/workoutOps';
 import { historyFor } from './features/workout/suggestionCtx';
+import { mountPreviewMarker } from './db/flavour';
 
 const root = createRoot(document.getElementById('root')!);
 
 async function boot() {
+  mountPreviewMarker();
   initServiceWorker();
   // P31-02: if another tab changes the database version while this one runs, this tab stops and explains
   const r = await openDatabase(undefined, undefined, undefined, { onVersionChange: (err) => root.render(<MantineProvider theme={theme} defaultColorScheme="dark"><RecoveryScreen error={err} /></MantineProvider>) });
