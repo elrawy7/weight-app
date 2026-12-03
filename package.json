@@ -27,7 +27,7 @@
     "@mantine/core": "7.17.8",
     "@mantine/hooks": "7.17.8",
     "@mantine/notifications": "7.17.8",
-    "@tabler/icons-react": "3.52.0",
+    "@tabler/icons-react": "3.54.0",
     "dexie": "4.4.7",
     "dexie-react-hooks": "1.1.7",
     "jszip": "3.10.2",
